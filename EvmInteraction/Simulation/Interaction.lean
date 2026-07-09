@@ -1,4 +1,4 @@
-import EvmCompiler.Simulation.OpenWorld
+import EvmInteraction.Simulation.OpenWorld
 import EvmYul.Data.Stack
 import EvmYul.MachineStateOps
 import EvmYul.Operations

@@ -2,7 +2,7 @@ import Lake
 open Lake DSL
 
 require evmyul from git
-  "https://github.com/danrobinson/EVMYulLean.git" @ "3c5c44a62f4e7964bd1bc648caa708a111664c84"
+  "https://github.com/danrobinson/EVMYulLean.git" @ "b08573c65e33feb5331abe2b7c1d76be89bb8eff"
 
 package «evm-interaction» {
   moreLeanArgs := #[
@@ -34,5 +34,5 @@ package «evm-interaction» {
 @[default_target]
 lean_lib «EvmInteraction» where
   roots := #[`EvmInteraction]
-  globs := #[`EvmInteraction, `EvmCompiler.Simulation.Interaction,
-             `EvmCompiler.Simulation.OpenWorld, `EvmCompiler.Simulation.Outcome].map Lake.Glob.one
+  globs := #[`EvmInteraction, `EvmInteraction.Simulation.Interaction,
+             `EvmInteraction.Simulation.OpenWorld, `EvmInteraction.Simulation.Outcome].map Lake.Glob.one
