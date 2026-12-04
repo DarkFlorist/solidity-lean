@@ -92,3 +92,26 @@ private def checksModExp : Bool :=
   | _ => false
 
 #guard checksModExp
+
+private def checksBytesArgument : Bool :=
+  let context := { Context.empty with gasleft := 100000 }
+  let (runtime, data) := (Runtime.ofState State.empty).allocMemory (.bytes [0x12, 0x34, 0x56])
+  let runtime := runtime.declareLocal "data" data
+  let runtime := runtime.declareLocal "alias" data
+  let runtime := runtime.declareLocal "success" (.word 0)
+  let assembly : InlineYul.Block :=
+    { externals := ["data", "alias", "success"]
+      body :=
+        [.assign (.external 2)
+           (.staticcall .gas (.literal 4)
+             (.binary .add (.read (.external 1)) (.literal 32))
+             (.mload (.read (.external 0))) (.literal 0) (.literal 32))] }
+  match SolI.runFromContext 4 context (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
+  | .ok (.normal updated) =>
+      match updated.lookupLocal? "success", updated.state.externalInteractions with
+      | some (.word 1), [.lowLevelCall call] =>
+          call.calldata == [0x12, 0x34, 0x56] && updated.scratch == call.calldata
+      | _, _ => false
+  | _ => false
+
+#guard checksBytesArgument

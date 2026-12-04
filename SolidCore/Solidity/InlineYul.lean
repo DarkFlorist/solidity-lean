@@ -70,10 +70,19 @@ structure Memory where
   scratch : List Nat := []
   freePointer : Word := 0x80
   temporary : List (Nat × Nat) := []
+  /-- Read-only Solidity allocations exposed by external bytes bindings. -/
+  allocated : List (Nat × List Nat) := []
   deriving Repr
 
 private def paddedPrefix (size : Nat) (bytes : List Nat) : List Nat :=
   bytes.take size ++ List.replicate (size - bytes.length) 0
+
+private def Memory.readAllocated? (memory : Memory) (offset size : Nat) :
+    Option (List Nat) :=
+  memory.allocated.findSome? fun (base, bytes) =>
+    if base ≤ offset && offset + size ≤ base + bytes.length then
+      some ((bytes.drop (offset - base)).take size)
+    else none
 
 def Memory.readBytes (memory : Memory) (offset size : Nat) : Except Error (List Nat) :=
   if size == 0 then pure []
@@ -84,7 +93,9 @@ def Memory.readBytes (memory : Memory) (offset size : Nat) : Except Error (List 
   else if max 0x80 memory.freePointer ≤ offset then
     pure ((List.range size).map fun i => (memory.temporary.lookup (offset + i)).getD 0)
   else
-    throw (.memoryBounds offset size)
+    match memory.readAllocated? offset size with
+    | some bytes => pure bytes
+    | none => throw (.memoryBounds offset size)
 
 def Memory.readWord (memory : Memory) (offset : Nat) : Except Error Word :=
   Precompile.bytesToWordBE <$> memory.readBytes offset 32
@@ -165,7 +176,10 @@ private def Memory.callInput (memory : Memory) (offset size : Word) :
   if size == 0 || offset + size ≤ 0x80 ||
       (offset + size ≤ finish && size ≤ memory.temporary.length) then
     memory.readBytes offset size
-  else throw (.memoryBounds offset size)
+  else
+    match memory.readAllocated? offset size with
+    | some bytes => pure bytes
+    | none => throw (.memoryBounds offset size)
 
 private def Expr.eval [Monad m] (host : Host m) : Expr → EvalM m Word
   | .literal value => pure (norm value)

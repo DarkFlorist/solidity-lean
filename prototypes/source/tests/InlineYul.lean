@@ -93,3 +93,15 @@ private def testHost : Host (StateM (List StaticRequest)) :=
     #[0]).run [] with
   | (.error (.memoryBounds 64 32), []) => true
   | _ => false
+
+private def typedBuffer : Memory :=
+  { freePointer := 0xc0
+    allocated := [(0x80, List.replicate 31 0 ++ [2, 0x12, 0x34] ++ List.replicate 30 0)] }
+
+#guard match typedBuffer.readBytes 0xa0 2 with
+  | .ok bytes => bytes == [0x12, 0x34]
+  | _ => false
+
+#guard match typedBuffer.writeWord 0xa0 17 with
+  | .error (.memoryBounds 0xa0 32) => true
+  | _ => false

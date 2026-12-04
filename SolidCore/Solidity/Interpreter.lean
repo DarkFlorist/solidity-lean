@@ -1270,6 +1270,8 @@ structure Runtime where
   state : State
   locals : LocalEnv
   memory : MemoryMap := {}
+  /-- Byte addresses assigned at allocation, keyed by memory reference ID. -/
+  memoryAddresses : List (Nat × Nat) := []
   nextMemory : Nat := 0
   nextMemoryByte : Nat := 0x80
   /-- Bytes in the current EVM frame's 0x00..0x3f scratch area. Missing
@@ -1338,6 +1340,7 @@ def Runtime.allocMemory (runtime : Runtime) (value : Value) :
   let id := runtime.nextMemory
   ( { runtime with
       memory := MemoryMap.insertLoop runtime.memory id value
+      memoryAddresses := (id, runtime.nextMemoryByte) :: runtime.memoryAddresses
       nextMemory := id + 1
       nextMemoryByte := runtime.nextMemoryByte + value.memoryAllocationBytes }
   , Value.memoryRef id )
@@ -9935,22 +9938,38 @@ private def inlineYulHost (context : Context) : InlineYul.Host (StateT Runtime S
       pure ({ success := call.success, output := call.output },
         updated.recordExternalInteraction (.lowLevelCall call)) }
 
+private def inlineYulBinding (runtime : Runtime) (name : String) :
+    Except RevertData (Word × Option (Nat × List Byte)) := do
+  let value ← match runtime.lookupLocal? name with
+    | some value => value.forceAbiLazy
+    | none => .error .typeMismatch
+  match value with
+  | .memoryRef id =>
+      match runtime.memoryAddresses.lookup id, runtime.loadMemory? id with
+      | some address, some (.bytes bytes) =>
+          let encoded := wordToBytesBE wordBytes bytes.length ++
+            bytesPrefixRightPadded (memoryRoundUpWord bytes.length) bytes
+          pure (address, some (address, encoded))
+      | _, _ => .error .typeMismatch
+  | value => pure (← value.expectWord, none)
+
 private def evalInlineYul (context : Context) (runtime : Runtime)
     (assembly : InlineYul.Block) : SolI Result := do
-  let inputs : Except RevertData (List Word) := assembly.externals.mapM fun name => do
-    let value ← match runtime.lookupLocal? name with
-      | some value => value.forceAbiLazy
-      | none => .error .typeMismatch
-    value.expectWord
+  let inputs : Except RevertData _ := assembly.externals.zipIdx.mapM fun (name, index) => do
+    let input ← inlineYulBinding runtime name
+    if input.2.isSome && assembly.writesExternal index then
+      .error .typeMismatch
+    else pure input
   match inputs with
   | .error error => pure (.reverted runtime error)
   | .ok inputs =>
       let memory : InlineYul.Memory :=
         { scratch := runtime.scratch
           freePointer := runtime.nextMemoryByte
-          temporary := runtime.yulTemporaryMemory }
+          temporary := runtime.yulTemporaryMemory
+          allocated := inputs.filterMap Prod.snd }
       let (outcome, updated) ← (InlineYul.runWith (inlineYulHost context)
-        assembly.body inputs.toArray memory).run runtime
+        assembly.body (inputs.map Prod.fst).toArray memory).run runtime
       match outcome with
       | .error _ => pure (.reverted updated .typeMismatch)
       | .ok (.reverted bytes) => pure (.reverted updated (RevertData.fromRawBytes bytes))

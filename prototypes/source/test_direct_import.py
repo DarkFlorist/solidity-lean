@@ -229,3 +229,27 @@ class DirectImportTests(unittest.TestCase):
             '.assign (.external 1) (.staticcall .gas (.literal 4) (.literal 0) '
             '(.literal 32) (.literal 32) (.literal 32))', lean,
         )
+
+    def test_imports_bytes_memory_and_contract_bindings(self):
+        source = """
+            pragma solidity ^0.8.28;
+            interface Target {}
+            contract ReferenceFixture {
+                function peek(Target target, bytes memory data)
+                    external view returns (bool success, uint256 output) {
+                    assembly ("memory-safe") {
+                        success := staticcall(gas(), target, add(data, 32), mload(data), 0, 32)
+                        output := mload(0)
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Reference.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Reference.sol", "ReferenceFixture")
+        lean = importer.render_module(ast, "Reference.sol", "ReferenceFixture", "DirectImport", True)
+        self.assertIn('externals := ["target", "data", "success", "output"]', lean)
+        self.assertIn('(.staticcall .gas (.read (.external 0))', lean)
+        self.assertIn('(.mload (.read (.external 1)))', lean)

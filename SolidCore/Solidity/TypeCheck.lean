@@ -11346,9 +11346,15 @@ def checkStmt (env : CheckEnv) :
         let supported := match env.lookupVar? name with
           | some (.uint 256) => true
           | some .bool => assembly.writesCanonicalBool index
+          | some .bytes =>
+              env.lookupLocalDataLocation? name == some .memory && !assembly.writesExternal index
+          | some (.bytesN 32) | some (.fixedBytes 32) | some (.address _) =>
+              !assembly.writesExternal index
+          | some (.user path) =>
+              (env.types.lookupContract? path).isSome && !assembly.writesExternal index
           | _ => false
         require (env.isLocalName name && supported)
-          (TypeError.unsupported ("inline Yul requires a local uint256 or canonical bool: " ++ name))
+          (TypeError.unsupported ("unsupported inline Yul local binding: " ++ name))
       require (assembly.externals.eraseDups.length == assembly.externals.length)
         (TypeError.unsupported "duplicate inline Yul binding")
       if assembly.usesHost then

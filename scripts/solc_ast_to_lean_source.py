@@ -1620,7 +1620,7 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
         name = YUL_WORD_BINDINGS_BY_ID.get(declaration)
         if (name is None or reference["valueSize"] != 1 or reference["isSlot"]
                 or reference["isOffset"] or reference.get("suffix")):
-            reject("expected a direct Solidity uint256 or bool local reference")
+            reject("unsupported Solidity local reference or reference suffix")
         index = externals[declaration]
         source_span = reference["src"]
         if source_span in references:
@@ -2516,7 +2516,16 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
         node["id"]: node["name"]
         for node in ast_objects(ast)
         if node.get("nodeType") == "VariableDeclaration"
-        and node.get("typeDescriptions", {}).get("typeString") in {"uint256", "bool"}
+        and (
+            node.get("typeDescriptions", {}).get("typeString") in {
+                "uint256", "bool", "bytes32", "address", "address payable",
+            }
+            or node.get("typeDescriptions", {}).get("typeString", "").startswith("contract ")
+            or (
+                node.get("storageLocation") == "memory"
+                and node.get("typeDescriptions", {}).get("typeString") == "bytes"
+            )
+        )
         and not node.get("stateVariable")
     }
     guard_no_unsupported_nodes(ast)
