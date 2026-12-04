@@ -36,7 +36,7 @@ def agrees (a b : Nat) : Bool :=
   | _ => false
 
 #guard match run [.mstore (.literal 33) (.literal 7)] #[] with
-  | .error (.memoryBounds 33 32) => true
+  | .error (.memoryBounds 64 64) => true
   | _ => false
 
 #guard match run [.mstore (.literal 1) (.literal 7)] #[] { scratch := [42, 43] } with
@@ -92,9 +92,9 @@ private def testHost : Host (StateM (List CallRequest)) :=
 
 #guard match (runWith testHost
     [.assign (.external 0)
-      (.staticcall .gas (.literal 5) (.literal 0) (.literal 0) (.literal 64) (.literal 32))]
-    #[0]).run [] with
-  | (.error (.memoryBounds 64 32), []) => true
+      (.staticcall .gas (.literal 5) (.literal 0) (.literal 0) (.literal 128) (.literal 32))]
+    #[0] { freePointer := 0xc0 }).run [] with
+  | (.error (.memoryBounds 128 32), []) => true
   | _ => false
 
 #guard match (runWith { testHost with address := 2 ^ 160 + 42, calldata := [1, 2, 3] }
@@ -168,4 +168,19 @@ private def bubbleFailure : Block :=
   | (.ok (.reverted [0xab]), [request]) =>
       request.kind == .delegatecall && request.target == 0xbeef &&
       request.input == [0x34, 0x56, 0, 0]
+  | _ => false
+
+#guard
+  let selector := 0x08c379a0 * 256 ^ 28
+  let message := 0x4d756c746963616c6c333a2063616c6c206661696c6564000000000000000000
+  match run
+      [.mstore (.literal 0) (.literal selector),
+       .mstore (.literal 4) (.literal 32),
+       .mstore (.literal 0x24) (.literal 23),
+       .mstore (.literal 0x44) (.literal message),
+       .revert (.literal 0) (.literal 0x84)] #[] with
+  | .ok (.reverted bytes) =>
+      bytes == [0x08, 0xc3, 0x79, 0xa0] ++ List.replicate 31 0 ++ [32] ++
+        List.replicate 31 0 ++ [23] ++ "Multicall3: call failed".toList.map Char.toNat ++
+        List.replicate 41 0
   | _ => false

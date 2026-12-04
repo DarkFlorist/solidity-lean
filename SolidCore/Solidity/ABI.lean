@@ -748,21 +748,44 @@ def decodeFunctionArgs? (function : FunctionDef)
   else
     abiArgOpt (AbiCleanups.lazyParamValues function.paramAbiCleanups values)
 
+private def attachCalldataArrayElements? (argData : Bytes) (headOffset : Nat)
+    (elementTy : Ty) (values : List Value) : Except RevertData Value := do
+  let base ← abiArgOpt (readWord? argData headOffset)
+  let stride ← abiArgOpt (elementTy.abiHeadWords?)
+  let elements := base + wordBytes
+  let values ← values.zipIdx.mapM fun (value, index) => do
+    match value with
+    | .tuple _ | .fixedArray _ =>
+        let head := index * stride * wordBytes
+        let relative ←
+          if elementTy.isDynamicAbi then abiArgOpt (readWord? argData (elements + head))
+          else pure head
+        pure (Value.abiLazy (.calldataPointer (selectorBytes + elements + relative)) value)
+    | _ => pure value
+  pure (.dynamicArray values)
+
 private def attachCalldataPointers (argData : Bytes) :
     Nat → List (Ty × AbiCleanup × Value) → Except RevertData (List Value)
   | _, [] => pure []
   | headIndex, (ty, cleanup, value) :: rest => do
       let headWords ← abiArgOpt (ty.abiHeadWords?)
       let headOffset := headIndex * wordBytes
-      let value ← match ty with
-        | .tuple _ | .fixedArray .. =>
+      let value ← match ty, value with
+        | .dynamicArray elementTy, .dynamicArray values =>
+            if AbiCleanup.decodeLazy cleanup then
+              match elementTy with
+              | .tuple _ | .fixedArray .. =>
+                  attachCalldataArrayElements? argData headOffset elementTy values
+              | _ => pure value
+            else pure value
+        | .tuple _, _ | .fixedArray .., _ =>
             if AbiCleanup.decodeLazy cleanup then do
               let offset ←
                 if ty.isDynamicAbi then abiArgOpt (readWord? argData headOffset)
                 else pure headOffset
               pure (Value.abiLazy (.calldataPointer (selectorBytes + offset)) value)
             else pure value
-        | _ => pure value
+        | _, _ => pure value
       let rest ← attachCalldataPointers argData (headIndex + headWords) rest
       pure (value :: rest)
 

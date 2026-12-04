@@ -180,8 +180,8 @@ class DirectImportTests(unittest.TestCase):
             return importer.render_module(ast, "Panic.sol", "PanicFixture", "DirectImport", True)
 
         self.assertIn('.mstore (.literal 32) (.read (.external 0)), .revert (.literal 28) (.literal 36)', render(source))
-        with self.assertRaisesRegex(importer.ImportError, "mstore overlaps the reserved memory words"):
-            render(source.replace("mstore(32, code)", "mstore(33, code)"))
+        overlapping = render(source.replace("mstore(32, code)", "mstore(33, code)"))
+        self.assertIn(".mstore (.literal 33)", overlapping)
 
     def test_imports_free_memory_pointer_store(self):
         source = """

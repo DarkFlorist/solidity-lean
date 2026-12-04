@@ -565,3 +565,28 @@ private def checksAbiCalldataPointer (dynamic : Bool) : Bool := Id.run do
       | some (.word 43), .ok (.tuple [.word 42]) => true
       | _, _ => false
   | _ => false
+
+#guard
+  let fields := [Ty.address, .bool, .bytesCalldata]
+  let calls := Ty.dynamicArray (.tuple fields)
+  let allow := Value.tuple [.word 0xfeed, .word 1, .bytes []]
+  let reject := Value.tuple [.word 0xfeed, .word 0, .bytes []]
+  let assembly : InlineYul.Block :=
+    { externals := ["calli", "flag"], calldataPointers := [0]
+      body := [.assign (.external 1) (.calldataload
+        (.binary .add (.read (.external 0)) (.literal 32)))] }
+  let fn : FunctionDef :=
+    { name := "secondFlag", selector? := some 0x12345678
+      params := [{ name := "calls", ty := calls }]
+      paramAbiCleanups := [.dynamicArray (.tuple [.none, .none, .none])]
+      returns := [{ name := "flag", ty := .uint256 }]
+      body := .block [.varDecl (.tuple fields) "calli" (some (.index (.var "calls") (.word 1))),
+        .inlineYul assembly] }
+  let contract : Contract := { functions := [fn] }
+  match ABI.encodeArgs? [calls] [.dynamicArray [allow, reject]] with
+  | none => false
+  | some args =>
+      match ABI.Contract.callCalldataAtFromWithContext? 12 contract contract.context State.empty
+          0 0 0 (ABI.encodeSelector 0x12345678 ++ args) with
+      | some result => result.success && result.output == wordToBytesBE 32 0
+      | none => false

@@ -100,6 +100,7 @@ def scratchSize : Nat := 64
 structure Memory where
   scratch : List Nat := []
   freePointer : Word := 0x80
+  reservedWords? : Option (List Nat) := none
   temporary : List (Nat × Nat) := []
   retainedStructs : List (Nat × Nat) := []
   /-- Encoded Solidity allocations exposed by external bytes bindings. -/
@@ -123,12 +124,30 @@ private def Memory.overlapsAllocation (memory : Memory) (offset size : Nat) : Bo
   memory.allocated.any fun (base, bytes) =>
     offset < base + bytes.length && base < offset + size
 
+private def Memory.reservedWords (memory : Memory) : List Nat :=
+  memory.reservedWords?.getD (Precompile.wordBytesBE memory.freePointer ++ List.replicate 32 0)
+
+private def Memory.reservedBytes (memory : Memory) : List Nat :=
+  paddedPrefix scratchSize memory.scratch ++ memory.reservedWords
+
+private def Memory.restoreSolidityMemory (memory : Memory) : Except Error Memory := do
+  let reserved := memory.reservedWords
+  let pointer := Precompile.bytesToWordBE (reserved.take 32)
+  if pointer < 0x80 || pointer > 2 ^ 25 || (reserved.drop 32).any (· != 0) then
+    throw (.memoryBounds 0x40 64)
+  pure { memory with freePointer := pointer, reservedWords? := none }
+
 def Memory.readBytes (memory : Memory) (offset size : Nat) : Except Error (List Nat) :=
   if size == 0 then pure []
-  else if offset + size ≤ 0x80 then
-    let reserved := paddedPrefix scratchSize memory.scratch ++
-      Precompile.wordBytesBE memory.freePointer ++ List.replicate 32 0
-    pure ((reserved.drop offset).take size)
+  else if offset < 0x80 && offset + size ≤ 2 ^ 25 then
+    let reserved := (memory.reservedBytes.drop offset).take size
+    let remaining := size - reserved.length
+    let tail := (List.range remaining).map fun i =>
+      let address := 0x80 + i
+      match memory.readAllocated? address 1 with
+      | some [byte] => byte
+      | _ => (memory.temporary.lookup address).getD 0
+    pure (reserved ++ tail)
   else
     match memory.readAllocated? offset size with
     | some bytes => pure bytes
@@ -144,7 +163,7 @@ private def inAllocation (offset size : Nat) (region : Nat × List Nat) : Bool :
   region.1 ≤ offset && offset + size ≤ region.1 + region.2.length
 
 private def Memory.writable (memory : Memory) (offset size : Nat) : Bool :=
-  size == 0 || offset + size ≤ scratchSize ||
+  size == 0 || offset + size ≤ 0x80 ||
     max 0x80 memory.temporaryStart ≤ offset ||
     memory.allocated.any (inAllocation offset size) ||
     memory.retainedStructs.any (fun (base, length) => base ≤ offset && offset + size ≤ base + length)
@@ -160,6 +179,15 @@ def Memory.writeBytes (memory : Memory) (offset : Nat) (bytes : List Nat) : Exce
   else if finish ≤ scratchSize then
     pure { memory with scratch := paddedPrefix offset memory.scratch ++
       bytes ++ memory.scratch.drop finish }
+  else if finish ≤ 0x80 then
+    let before := memory.reservedBytes
+    let image := before.take offset ++ bytes ++ before.drop finish
+    let reserved := image.drop scratchSize
+    let pointer := Precompile.bytesToWordBE (reserved.take 32)
+    pure { memory with
+      scratch := image.take scratchSize
+      reservedWords? := some reserved
+      freePointer := if 0x80 ≤ pointer && pointer ≤ 2 ^ 25 then pointer else memory.freePointer }
   else if !memory.allocated.any (inAllocation offset bytes.length) then
     let written := bytes.zipIdx.map fun (byte, i) => (offset + i, byte)
     let previous := memory.temporary.filter fun (address, _) =>
@@ -174,10 +202,7 @@ def Memory.writeBytes (memory : Memory) (offset : Nat) (bytes : List Nat) : Exce
     pure { memory with allocated }
 
 def Memory.writeWord (memory : Memory) (offset : Nat) (word : Word) : Except Error Memory :=
-  if offset == 0x40 then
-    if 0x80 ≤ word && word ≤ 2 ^ 25 then pure { memory with freePointer := word }
-    else throw (.memoryBounds word 0)
-  else memory.writeBytes offset (Precompile.wordBytesBE word)
+  memory.writeBytes offset (Precompile.wordBytesBE word)
 
 private structure Frame where
   locals : Bindings := []
@@ -254,7 +279,7 @@ private def hostAction [Monad m] (action : m α) : EvalM m α :=
 temporary extent. Gaps within either extent are zero-filled. -/
 private def Memory.bufferAvailable (memory : Memory) (offset size : Word) : Bool :=
   let finish := memory.temporary.foldl (fun hi (address, _) => max hi (address + 1)) 0
-  size == 0 || offset + size ≤ 0x80 ||
+  size == 0 || (offset < 0x80 && offset + size ≤ 2 ^ 25) ||
     (max 0x80 memory.temporaryStart ≤ offset &&
       offset + size ≤ finish && size ≤ memory.temporary.length) ||
     memory.allocated.any (inAllocation offset size)
@@ -644,11 +669,11 @@ private def evalStmts [Monad m] (host : Host m) :
 def runWith [Monad m] (host : Host m) (stmts : List Stmt) (externals : Array Word)
     (memory : Memory := {}) (returndata : List Nat := []) : m (Except Error Result) := do
   let result ← ((evalStmts host (stmtCount stmts) stmts).run { externals, memory, returndata }).run
-  pure (result.map fun (reverted, frame) =>
+  pure (result.bind fun (reverted, frame) =>
     match reverted with
-    | some (.revert bytes) => .reverted bytes
-    | some (.returnBytes bytes) => .returned bytes
-    | none => .normal frame.externals frame.memory)
+    | some (.revert bytes) => pure (.reverted bytes)
+    | some (.returnBytes bytes) => pure (.returned bytes)
+    | none => .normal frame.externals <$> frame.memory.restoreSolidityMemory)
 
 /-- Run a block without an external execution environment. -/
 def run (stmts : List Stmt) (externals : Array Word) (memory : Memory := {}) :

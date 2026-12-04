@@ -1755,9 +1755,6 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
                 if builtin not in {"mstore", "mstore8", "revert", "return"} or len(arguments) != 2:
                     reject(f"unsupported statement builtin {builtin!r}")
                 offset, operand = arguments
-                if builtin == "mstore" and offset["nodeType"] == "YulLiteral":
-                    if 32 < word_literal(offset) < 128 and word_literal(offset) != 64:
-                        reject("mstore overlaps the reserved memory words")
                 constructor = "returnBytes" if builtin == "return" else builtin
                 body.append(f".{constructor} {expr(offset)} {expr(operand)}")
             else:

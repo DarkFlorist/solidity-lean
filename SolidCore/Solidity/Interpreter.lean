@@ -7438,6 +7438,23 @@ def Expr.listEvalFuel : List Expr -> Nat
 
 end
 
+private def Value.isCalldataAggregatePointer : Value → Bool
+  | .abiLazy (.calldataPointer _) _ => true
+  | _ => false
+
+private def Runtime.derefIndexContainer (runtime : Runtime) (value : Value) :
+    Except RevertData Value :=
+  match value with
+  | .dynamicArray values =>
+      if values.any Value.isCalldataAggregatePointer then pure value
+      else runtime.derefMemoryValue value
+  | _ => runtime.derefMemoryValue value
+
+private def Runtime.derefIndexResult (runtime : Runtime) (value : Value) :
+    Except RevertData Value :=
+  if value.isCalldataAggregatePointer then pure value
+  else runtime.derefMemoryValue value
+
 mutual
 
 def Expr.evalFuel (fuel : Nat)
@@ -8202,9 +8219,9 @@ def Expr.evalFuel (fuel : Nat)
                         | [baseValue, indexValue] => do
                             let indexWord ← indexValue.expectWord
                             let baseValue ←
-                              runtime'.derefMemoryValue baseValue
+                              runtime'.derefIndexContainer baseValue
                             let value ← baseValue.index? indexWord
-                            let value ← runtime'.derefMemoryValue value
+                            let value ← runtime'.derefIndexResult value
                             pure (value, runtime')
                         | _ => throw <| SolidityFailure.revert RevertData.typeMismatch
                 | _ =>
@@ -8214,9 +8231,9 @@ def Expr.evalFuel (fuel : Nat)
                     match values with
                     | [baseValue, indexValue] => do
                         let indexWord ← indexValue.expectWord
-                        let baseValue ← runtime'.derefMemoryValue baseValue
+                        let baseValue ← runtime'.derefIndexContainer baseValue
                         let value ← baseValue.index? indexWord
-                        let value ← runtime'.derefMemoryValue value
+                        let value ← runtime'.derefIndexResult value
                         pure (value, runtime')
                     | _ => throw <| SolidityFailure.revert RevertData.typeMismatch
           | Expr.slice base start stop => do
@@ -10049,9 +10066,13 @@ private def Runtime.acceptsYulFreePointer (runtime : Runtime) (pointer : Nat) : 
     | some value => address + value.memoryAllocationBytes ≤ pointer
     | none => false
 
+private def Ty.isYulMemoryReferenceField : Ty → Bool
+  | .bytesCalldata | .dynamicArray _ | .fixedArray .. | .tuple _ => true
+  | _ => false
+
 def Ty.isYulMemoryStructField : Ty → Bool
   | .uint256 | .int256 | .bool | .address | .fixedBytes _ => true
-  | _ => false
+  | ty => ty.isYulMemoryReferenceField
 
 private def Runtime.registerYulStruct (runtime : Runtime) (name : String)
     (fields : List Ty) : Option Runtime :=
@@ -10064,7 +10085,21 @@ private def Runtime.registerYulStruct (runtime : Runtime) (name : String)
     | some (.tuple _) => some runtime
     | _ => none
 
-private def yulMemoryStructValues (fields : List Ty) (bytes : List Byte) : Option (List Value) :=
+private def Runtime.yulMemoryStructBytes (runtime : Runtime) (fields : List Ty)
+    (value : Value) : Option (List Byte) := do
+  let .tuple values := value | none
+  if values.length != fields.length then none
+  else
+    let words ← (fields.zip values).mapM fun (ty, value) =>
+      if ty.isYulMemoryReferenceField then do
+        let .memoryRef id := value | none
+        let address ← runtime.memoryAddresses.lookup id
+        pure (wordToBytesBE wordBytes address)
+      else abiStaticBytes? ty value
+    pure words.flatten
+
+private def Runtime.yulMemoryStructValues (runtime : Runtime) (fields : List Ty)
+    (bytes : List Byte) : Option (List Value) :=
   fields.zipIdx.mapM fun (ty, index) => do
     let field := (bytes.drop (wordBytes * index)).take wordBytes
     let word := bytesToWordBE field
@@ -10072,14 +10107,20 @@ private def yulMemoryStructValues (fields : List Ty) (bytes : List Byte) : Optio
     | .bool => some (.word (if word == 0 then 0 else 1))
     | .address => some (.word (word % 2 ^ 160))
     | .fixedBytes size => some (.fixedBytes size (bytesToWordBE (field.take size)))
-    | _ => (abiDecodeValueAtWithFuel? (Ty.abiDecodeFuel ty) bytes index ty).toOption
+    | _ =>
+        if ty.isYulMemoryReferenceField then do
+          let (id, _) ← runtime.memoryAddresses.find? (fun (_, address) => address == word)
+          let value ← runtime.loadMemory? id
+          let _ ← ty.coerceValue? value
+          some (.memoryRef id)
+        else (abiDecodeValueAtWithFuel? (Ty.abiDecodeFuel ty) bytes index ty).toOption
 
 private def Runtime.seedYulStructs (runtime : Runtime) (memory : InlineYul.Memory) :
     Option InlineYul.Memory :=
   runtime.yulStructLayouts.foldlM (fun memory (id, fields) => do
     let address ← runtime.memoryAddresses.lookup id
     let value ← runtime.loadMemory? id
-    let bytes ← abiEncodeStaticValue? (.tuple fields) value
+    let bytes ← runtime.yulMemoryStructBytes fields value
     let retained := (address, bytes.length) :: memory.retainedStructs
     let memory := { memory with retainedStructs := retained }
     match runtime.yulStructSnapshots.lookup id with
@@ -10096,9 +10137,9 @@ private def Runtime.seedYulStructs (runtime : Runtime) (memory : InlineYul.Memor
 
 private def Runtime.storeYulStruct (runtime : Runtime) (id : Nat) (fields : List Ty)
     (bytes : List Byte) : Option Runtime := do
-  let values ← yulMemoryStructValues fields bytes
+  let values ← runtime.yulMemoryStructValues fields bytes
   let value := Value.tuple values
-  let snapshot ← abiEncodeStaticValue? (.tuple fields) value
+  let snapshot ← runtime.yulMemoryStructBytes fields value
   some { runtime with
     memory := MemoryMap.insertLoop runtime.memory id value
     yulStructSnapshots := (id, snapshot) :: runtime.yulStructSnapshots.filter (·.1 != id) }
