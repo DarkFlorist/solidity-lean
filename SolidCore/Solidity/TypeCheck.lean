@@ -11345,6 +11345,7 @@ def checkStmt (env : CheckEnv) :
       for (name, index) in assembly.externals.zipIdx do
         let supported := match env.lookupVar? name with
           | some (.uint 256) => true
+          | some (.uint bits) => assembly.writesCanonicalUint index bits
           | some .bool => assembly.writesCanonicalBool index
           | some .bytes | some (.array _ none) =>
               env.lookupLocalDataLocation? name == some .memory && !assembly.writesExternal index

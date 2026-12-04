@@ -1717,6 +1717,9 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
                     offset, size, *topics = map(expr, arguments)
                     body.append(f".log {offset} {size} {lean_list(topics)}")
                     continue
+                if builtin == "invalid" and not arguments:
+                    body.append(".invalid")
+                    continue
                 if builtin not in {"mstore", "mstore8", "revert", "return"} or len(arguments) != 2:
                     reject(f"unsupported statement builtin {builtin!r}")
                 offset, operand = arguments
@@ -2535,8 +2538,9 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
         if node.get("nodeType") == "VariableDeclaration"
         and (
             node.get("typeDescriptions", {}).get("typeString") in {
-                "uint256", "bool", "bytes32", "address", "address payable",
+                "bool", "bytes32", "address", "address payable",
             }
+            or re.fullmatch(r"uint[0-9]+", node.get("typeDescriptions", {}).get("typeString", ""))
             or node.get("typeDescriptions", {}).get("typeString", "").startswith("contract ")
             or (
                 node.get("storageLocation") == "memory"

@@ -10048,6 +10048,7 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
         assembly.body (inputs.map Prod.fst).toArray memory runtime.returndata).run runtime
       match outcome with
       | .error .returndataBounds => pure (.reverted updated (.exceptional .returndataOutOfBounds))
+      | .error .invalidOpcode => pure (.reverted updated (.exceptional .invalidOpcode))
       | .error _ => pure (.reverted updated .typeMismatch)
       | .ok (.reverted bytes) => pure (.reverted updated (RevertData.fromRawBytes bytes))
       | .ok (.returned bytes) =>

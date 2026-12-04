@@ -396,3 +396,37 @@ private def invalidLog : InlineYul.Block :=
 #guard match invalidLog.check with
   | .error (.invalidTopicCount 5) => true
   | _ => false
+
+private def cloneBindings : InlineYul.Block :=
+  { externals := ["offset", "universe", "token"]
+    body :=
+      [.declare "ptr" (.mload (.literal 0x40)),
+       .extcodecopy .address (.read (.local "ptr")) (.read (.external 0)) (.literal 51),
+       .assign (.external 1) (.binary .shr (.literal 8) (.mload (.read (.local "ptr")))),
+       .assign (.external 2) (.binary .shr (.literal 96)
+         (.mload (.binary .add (.read (.local "ptr")) (.literal 31))))] }
+
+#guard cloneBindings.writesCanonicalUint 1 248 &&
+  !cloneBindings.writesCanonicalUint 1 247 && cloneBindings.writesCanonicalAddress 2
+
+#guard
+  let universeId := 2 ^ 248 - 1
+  let token := 0x1234567890abcdefabcdef001122334455667788
+  let code := List.replicate 45 0xaa ++ wordToBytesBE 31 universeId ++ wordToBytesBE 20 token
+  let context := { Context.empty with self := 0xbeef, accountCodes := [(0xbeef, code)] }
+  let rt := (Runtime.ofState State.empty).declareLocal "offset" (.word 45)
+  let rt := (rt.declareLocal "universe" (.word 0)).declareLocal "token" (.word 0)
+  match SolI.runFromContext 1 context (Stmt.eval 1 [] context rt (.inlineYul cloneBindings)) with
+  | .ok (.normal out) =>
+      match out.lookupLocal? "universe", out.lookupLocal? "token" with
+      | some (.word u), some (.word t) => u == universeId && t == token
+      | _, _ => false
+  | _ => false
+
+
+#guard
+  let rt := Runtime.ofState State.empty
+  let assembly : InlineYul.Block := { externals := [], body := [.invalid] }
+  match SolI.runFromContext 1 Context.empty (Stmt.eval 1 [] Context.empty rt (.inlineYul assembly)) with
+  | .ok (.reverted _ (.exceptional .invalidOpcode)) => assembly.alwaysReverts
+  | _ => false

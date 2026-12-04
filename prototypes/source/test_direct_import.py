@@ -320,6 +320,32 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn("[(.read (.external 1)), (.literal 2), (.literal 3), (.literal 4)]", lean)
         self.assertIn(".log (.literal 0) (.literal 0) []", lean)
 
+    def test_imports_native_clone_binding_decoding(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract CloneFixture {
+                function fail() external pure { assembly { invalid() } }
+                function bindings(uint256 offset) external view returns (uint248 universe, address token) {
+                    assembly ("memory-safe") {
+                        let ptr := mload(0x40)
+                        extcodecopy(address(), ptr, offset, 51)
+                        universe := shr(8, mload(ptr))
+                        token := shr(96, mload(add(ptr, 31)))
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Clone.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Clone.sol", "CloneFixture")
+        lean = importer.render_module(ast, "Clone.sol", "CloneFixture", "DirectImport", True)
+        self.assertIn('externals := ["offset", "universe", "token"]', lean)
+        self.assertIn('.extcodecopy .address (.read (.local "ptr"))', lean)
+        self.assertIn(".assign (.external 1) (.binary .shr (.literal 8)", lean)
+        self.assertIn("body := [.invalid]", lean)
+
     def test_imports_bytes_memory_and_contract_bindings(self):
         source = """
             pragma solidity ^0.8.28;

@@ -62,6 +62,7 @@ inductive Stmt where
   | log (offset size : Expr) (topics : List Expr)
   | returnBytes (offset size : Expr)
   | revert (offset size : Expr)
+  | invalid
   | returndataCopy (target offset size : Expr)
   | ifThen (condition : Expr) (body : List Stmt)
   deriving Repr
@@ -80,6 +81,7 @@ inductive Error where
   | memoryBounds (offset size : Nat)
   | unavailableHost
   | returndataBounds
+  | invalidOpcode
   | invalidTopicCount (count : Nat)
   | exhaustedTraversal
   deriving Repr
@@ -127,6 +129,10 @@ private def Memory.writable (memory : Memory) (offset size : Nat) : Bool :=
   size == 0 || offset + size ≤ scratchSize ||
     max 0x80 memory.freePointer ≤ offset ||
     memory.allocated.any (inAllocation offset size)
+
+/-- Bound bulk copies before allocating their zero padding. -/
+private def Memory.copyWritable (memory : Memory) (offset size : Nat) : Bool :=
+  size == 0 || (offset + size ≤ 2 ^ 25 && memory.writable offset size)
 
 def Memory.writeBytes (memory : Memory) (offset : Nat) (bytes : List Nat) : Except Error Memory :=
   let finish := offset + bytes.length
@@ -406,6 +412,7 @@ private def checkStmts (externals : Nat) :
           for topic in topics do
             topic.check externals locals
           checkStmts externals fuel locals rest
+      | .invalid => checkStmts externals fuel locals rest
       | .ifThen condition body =>
           condition.check externals locals
           checkStmts externals fuel locals body
@@ -440,11 +447,18 @@ private def Block.writesOnly (assembly : Block) (index : Nat) (allowed : Expr �
 def Block.writesCanonicalBool (assembly : Block) (index : Nat) : Bool :=
   assembly.writesOnly index Expr.canonicalBool
 
+private def Expr.fitsUnsigned (bits : Nat) : Expr → Bool
+  | .literal value => value < 2 ^ bits
+  | .binary .shr (.literal shift) _ => 256 ≤ min (norm shift) 256 + bits
+  | .binary .and (.literal mask) _ | .binary .and _ (.literal mask) => mask < 2 ^ bits
+  | .address | .create .. | .create2 .. => 160 ≤ bits
+  | _ => false
+
+def Block.writesCanonicalUint (assembly : Block) (index bits : Nat) : Bool :=
+  assembly.writesOnly index (Expr.fitsUnsigned bits)
+
 def Block.writesCanonicalAddress (assembly : Block) (index : Nat) : Bool :=
-  assembly.writesOnly index fun
-    | .literal value => value < 2 ^ 160
-    | .address | .create .. | .create2 .. => true
-    | _ => false
+  assembly.writesCanonicalUint index 160
 
 private def Expr.hostEffect : Expr → Nat
   | .call .. | .delegatecall .. | .create .. | .create2 .. => 2
@@ -464,6 +478,7 @@ def Block.hostEffect (assembly : Block) : Nat :=
       | .calldataCopy target offset size =>
           max target.hostEffect (max offset.hostEffect size.hostEffect)
       | .log .. => 2
+      | .invalid => 0
       | .extcodecopy account target offset size =>
           max 1 (max account.hostEffect (max target.hostEffect (max offset.hostEffect size.hostEffect))))) 0
 
@@ -474,7 +489,7 @@ def Block.returnsBytes (assembly : Block) : Bool :=
 
 def Block.alwaysReverts (assembly : Block) : Bool :=
   !assembly.returnsBytes && assembly.body.any fun
-    | .revert .. => true
+    | .revert .. | .invalid => true
     | _ => false
 
 inductive Result where
@@ -527,7 +542,7 @@ private def evalStmts [Monad m] (host : Host m) :
           let target ← target.eval host
           let frame ← get
           -- Reject impractically large EVM memory expansion before materializing the bytes.
-          if size != 0 && (target + size > 2 ^ 25 || !frame.memory.writable target size) then
+          if !frame.memory.copyWritable target size then
             throw (.memoryBounds target size)
           let memory ← fromExcept (frame.memory.writeBytes target
             (paddedPrefix size (host.calldata.drop offset)))
@@ -538,7 +553,7 @@ private def evalStmts [Monad m] (host : Host m) :
           let target ← target.eval host
           let account ← account.eval host
           let frame ← get
-          if !frame.memory.bufferAvailable target size || !frame.memory.writable target size then
+          if !frame.memory.copyWritable target size then
             throw (.memoryBounds target size)
           let code ← hostAction (host.code account)
           let memory ← fromExcept (frame.memory.writeBytes target
@@ -548,6 +563,7 @@ private def evalStmts [Monad m] (host : Host m) :
           let size ← size.eval host
           let offset ← offset.eval host
           return some (.revert (← fromExcept ((← get).memory.bufferSlice offset size)))
+      | .invalid => throw .invalidOpcode
       | .returnBytes offset size =>
           let size ← size.eval host
           let offset ← offset.eval host
