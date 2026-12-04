@@ -1,8 +1,10 @@
 import Lake
 open Lake DSL
 
+-- Lean 4.36 port of danrobinson/EVMYulLean @ b08573c, hosted as a branch of
+-- DarkFlorist/solidity-lean until a proper fork exists.
 require evmyul from git
-  "https://github.com/danrobinson/EVMYulLean.git" @ "b08573c65e33feb5331abe2b7c1d76be89bb8eff"
+  "https://github.com/DarkFlorist/solidity-lean.git" @ "c1ec6bf66f420fa73ddac363e7dc0bf65eec5f5f"
 
 package «evm-interaction» {
   moreLeanArgs := #[

@@ -176,6 +176,7 @@ theorem extCodeHash_evm (state : EvmYul.State .EVM) (value : EvmYul.UInt256) :
     simp [emptyAccount, EvmYul.Account.emptyAccount,
       EvmYul.State.accountCodeImage, OpenAccount.empty,
       OpenAccount.ofEVM]
+    all_goals rfl
   simp [extCodeHash, dead, EvmYul.State.extCodeHash,
     EvmYul.State.dead, hEmpty]
 
@@ -234,15 +235,21 @@ theorem sstore_eq {τ : EvmYul.OperationType}
   congr 1
   funext account
   congr 1
-  simp [sstoreRefundBalance, initialStorageValue,
-    currentStorageValue]
-  have hStorage :
-      (state.accountMap.find! state.executionEnv.codeOwner).1.storage =
-        (state.accountMap.find! state.executionEnv.codeOwner).storage := by
-    rfl
-  rw [hStorage]
-  cases hInitial : state.σ₀.find? state.executionEnv.codeOwner <;>
-    simp [hInitial, Option.option] <;> rfl
+  have hCur :
+      (state.accountMap.find! state.executionEnv.codeOwner).1.storage.findD key ⟨0⟩ =
+        currentStorageValue state state.executionEnv.codeOwner key := rfl
+  have hInit :
+      (match state.σ₀.find? state.executionEnv.codeOwner with
+        | none => (⟨0⟩ : EvmYul.UInt256)
+        | some acc => acc.storage.findD key ⟨0⟩) =
+        initialStorageValue state state.executionEnv.codeOwner key := by
+    unfold initialStorageValue
+    cases state.σ₀.find? state.executionEnv.codeOwner <;> rfl
+  simp only [hCur, sstoreRefundBalance]
+  -- Lean 4.36 no longer lets `cases` generalize the initial-storage lookup
+  -- under the dependent `Decidable` instances, so rewrite it pointwise.
+  congr
+  all_goals exact hInit
 
 end CodeErasedState
 
@@ -255,7 +262,7 @@ counters are intentionally excluded.
 structure OpenWorld where
   accounts : EvmYul.AddrMap OpenAccount
   substate : EvmYul.Substate
-  createdAccounts : Batteries.RBSet OpenAddress compare
+  createdAccounts : RBTree.RBSet OpenAddress compare
   deriving Inhabited
 
 namespace OpenWorld
@@ -272,43 +279,43 @@ theorem ext_of_fields
 
 theorem find?_mapVal_const
     {α β γ : Type} {cmp : α → α → Ordering}
-    (map : Batteries.RBMap α β cmp) (f : β → γ) (key : α) :
+    (map : RBTree.RBMap α β cmp) (f : β → γ) (key : α) :
     (map.mapVal fun _ value => f value).find? key =
       (map.find? key).map f := by
   rcases map with ⟨tree, hTree⟩
   change
     Option.map Prod.snd
-        (Batteries.RBNode.find? (fun entry => cmp key entry.1)
-          (tree.map (Batteries.RBMap.Imp.mapSnd fun _ value => f value))) =
+        (RBTree.RBNode.find? (fun entry => cmp key entry.1)
+          (tree.map (RBTree.RBMap.Imp.mapSnd fun _ value => f value))) =
       Option.map f
         (Option.map Prod.snd
-          (Batteries.RBNode.find? (fun entry => cmp key entry.1) tree))
+          (RBTree.RBNode.find? (fun entry => cmp key entry.1) tree))
   clear hTree
   induction tree with
   | nil => rfl
   | node color left entry right leftIH rightIH =>
       cases hCompare : cmp key entry.1 <;>
-        simp [Batteries.RBNode.map, Batteries.RBNode.find?,
-          Batteries.RBMap.Imp.mapSnd, hCompare, leftIH, rightIH,
+        simp [RBTree.RBNode.map, RBTree.RBNode.find?,
+          RBTree.RBMap.Imp.mapSnd, hCompare, leftIH, rightIH,
           Function.comp_def]
 
 private theorem mapSnd_setBlack
     {α β γ : Type} (f : α → β → γ)
-    (tree : Batteries.RBNode (α × β)) :
-    (tree.setBlack.map (Batteries.RBMap.Imp.mapSnd f)) =
-      (tree.map (Batteries.RBMap.Imp.mapSnd f)).setBlack := by
+    (tree : RBTree.RBNode (α × β)) :
+    (tree.setBlack.map (RBTree.RBMap.Imp.mapSnd f)) =
+      (tree.map (RBTree.RBMap.Imp.mapSnd f)).setBlack := by
   cases tree <;> rfl
 
 private theorem mapSnd_balance1
     {α β γ : Type} (f : α → β → γ)
-    (left : Batteries.RBNode (α × β)) (value : α × β)
-    (right : Batteries.RBNode (α × β)) :
-    (Batteries.RBNode.balance1 left value right).map
-        (Batteries.RBMap.Imp.mapSnd f) =
-      Batteries.RBNode.balance1
-        (left.map (Batteries.RBMap.Imp.mapSnd f))
-        (Batteries.RBMap.Imp.mapSnd f value)
-        (right.map (Batteries.RBMap.Imp.mapSnd f)) := by
+    (left : RBTree.RBNode (α × β)) (value : α × β)
+    (right : RBTree.RBNode (α × β)) :
+    (RBTree.RBNode.balance1 left value right).map
+        (RBTree.RBMap.Imp.mapSnd f) =
+      RBTree.RBNode.balance1
+        (left.map (RBTree.RBMap.Imp.mapSnd f))
+        (RBTree.RBMap.Imp.mapSnd f value)
+        (right.map (RBTree.RBMap.Imp.mapSnd f)) := by
   cases left with
   | nil => rfl
   | node color leftLeft leftValue leftRight =>
@@ -332,14 +339,14 @@ private theorem mapSnd_balance1
 
 private theorem mapSnd_balance2
     {α β γ : Type} (f : α → β → γ)
-    (left : Batteries.RBNode (α × β)) (value : α × β)
-    (right : Batteries.RBNode (α × β)) :
-    (Batteries.RBNode.balance2 left value right).map
-        (Batteries.RBMap.Imp.mapSnd f) =
-      Batteries.RBNode.balance2
-        (left.map (Batteries.RBMap.Imp.mapSnd f))
-        (Batteries.RBMap.Imp.mapSnd f value)
-        (right.map (Batteries.RBMap.Imp.mapSnd f)) := by
+    (left : RBTree.RBNode (α × β)) (value : α × β)
+    (right : RBTree.RBNode (α × β)) :
+    (RBTree.RBNode.balance2 left value right).map
+        (RBTree.RBMap.Imp.mapSnd f) =
+      RBTree.RBNode.balance2
+        (left.map (RBTree.RBMap.Imp.mapSnd f))
+        (RBTree.RBMap.Imp.mapSnd f value)
+        (right.map (RBTree.RBMap.Imp.mapSnd f)) := by
   cases right with
   | nil => rfl
   | node color rightLeft rightValue rightRight =>
@@ -364,10 +371,10 @@ private theorem mapSnd_balance2
 private theorem mapSnd_ins
     {α β γ : Type} {cmp : α → α → Ordering}
     (f : α → β → γ) (key : α) (value : β)
-    (tree : Batteries.RBNode (α × β)) :
+    (tree : RBTree.RBNode (α × β)) :
     (tree.ins (Ordering.byKey Prod.fst cmp) (key, value)).map
-        (Batteries.RBMap.Imp.mapSnd f) =
-      (tree.map (Batteries.RBMap.Imp.mapSnd f)).ins
+        (RBTree.RBMap.Imp.mapSnd f) =
+      (tree.map (RBTree.RBMap.Imp.mapSnd f)).ins
         (Ordering.byKey Prod.fst cmp) (key, f key value) := by
   induction tree with
   | nil => rfl
@@ -375,36 +382,36 @@ private theorem mapSnd_ins
       cases color with
       | red =>
           cases hCompare : cmp key entry.1 <;>
-            simp [Batteries.RBNode.ins, Batteries.RBNode.map,
-              Batteries.RBMap.Imp.mapSnd, Ordering.byKey,
+            simp [RBTree.RBNode.ins, RBTree.RBNode.map,
+              RBTree.RBMap.Imp.mapSnd, Ordering.byKey,
               hCompare, leftIH, rightIH]
       | black =>
           cases hCompare : cmp key entry.1 with
           | lt =>
-              simp only [Batteries.RBNode.ins, Batteries.RBNode.map,
-                Batteries.RBMap.Imp.mapSnd, Ordering.byKey, hCompare]
+              simp only [RBTree.RBNode.ins, RBTree.RBNode.map,
+                RBTree.RBMap.Imp.mapSnd, Ordering.byKey, hCompare]
               rw [mapSnd_balance1, leftIH]
-              simp [Batteries.RBMap.Imp.mapSnd]
+              simp [RBTree.RBMap.Imp.mapSnd]
           | gt =>
-              simp only [Batteries.RBNode.ins, Batteries.RBNode.map,
-                Batteries.RBMap.Imp.mapSnd, Ordering.byKey, hCompare]
+              simp only [RBTree.RBNode.ins, RBTree.RBNode.map,
+                RBTree.RBMap.Imp.mapSnd, Ordering.byKey, hCompare]
               rw [mapSnd_balance2, rightIH]
-              simp [Batteries.RBMap.Imp.mapSnd]
+              simp [RBTree.RBMap.Imp.mapSnd]
           | eq =>
-              simp [Batteries.RBNode.ins, Batteries.RBNode.map,
-                Batteries.RBMap.Imp.mapSnd, Ordering.byKey, hCompare]
+              simp [RBTree.RBNode.ins, RBTree.RBNode.map,
+                RBTree.RBMap.Imp.mapSnd, Ordering.byKey, hCompare]
 
 private theorem mapSnd_insert
     {α β γ : Type} {cmp : α → α → Ordering}
     (f : α → β → γ) (key : α) (value : β)
-    (tree : Batteries.RBNode (α × β)) :
+    (tree : RBTree.RBNode (α × β)) :
     (tree.insert (Ordering.byKey Prod.fst cmp) (key, value)).map
-        (Batteries.RBMap.Imp.mapSnd f) =
-      (tree.map (Batteries.RBMap.Imp.mapSnd f)).insert
+        (RBTree.RBMap.Imp.mapSnd f) =
+      (tree.map (RBTree.RBMap.Imp.mapSnd f)).insert
         (Ordering.byKey Prod.fst cmp) (key, f key value) := by
-  unfold Batteries.RBNode.insert
+  unfold RBTree.RBNode.insert
   have hColor :
-      (tree.map (Batteries.RBMap.Imp.mapSnd f)).isRed = tree.isRed := by
+      (tree.map (RBTree.RBMap.Imp.mapSnd f)).isRed = tree.isRed := by
     cases tree <;> rfl
   rw [hColor]
   cases tree.isRed <;>
@@ -412,7 +419,7 @@ private theorem mapSnd_insert
 
 theorem mapVal_insert
     {α β γ : Type} {cmp : α → α → Ordering}
-    (map : Batteries.RBMap α β cmp) (f : α → β → γ)
+    (map : RBTree.RBMap α β cmp) (f : α → β → γ)
     (key : α) (value : β) :
     (map.insert key value).mapVal f =
       (map.mapVal f).insert key (f key value) := by
@@ -455,16 +462,16 @@ private theorem mapVal_leftInverse
     {α β γ : Type} {cmp : α → α → Ordering}
     (f : α → β → γ) (g : α → γ → β)
     (h : ∀ key value, g key (f key value) = value)
-    (map : Batteries.RBMap α β cmp) :
+    (map : RBTree.RBMap α β cmp) :
     (map.mapVal f).mapVal g = map := by
   apply Subtype.ext
-  change Batteries.RBNode.map (Batteries.RBMap.Imp.mapSnd g)
-      (Batteries.RBNode.map (Batteries.RBMap.Imp.mapSnd f) map.1) = map.1
+  change RBTree.RBNode.map (RBTree.RBMap.Imp.mapSnd g)
+      (RBTree.RBNode.map (RBTree.RBMap.Imp.mapSnd f) map.1) = map.1
   induction map.1 with
   | nil => rfl
   | node color left value right leftIH rightIH =>
-      simp [Batteries.RBNode.map, leftIH, rightIH,
-        Batteries.RBMap.Imp.mapSnd, h]
+      simp [RBTree.RBNode.map, leftIH, rightIH,
+        RBTree.RBMap.Imp.mapSnd, h]
 
 def ofYulState (state : EvmYul.State .Yul) : OpenWorld where
   accounts := state.accountMap.mapVal fun _ account => OpenAccount.ofYul account
