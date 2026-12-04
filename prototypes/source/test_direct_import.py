@@ -278,6 +278,27 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn('.calldataCopy (.read (.local "ptr")) (.literal 0) .calldatasize', lean)
         self.assertIn("(.delegatecall .gas (.read (.external 0))", lean)
 
+    def test_imports_native_memory_array_length_write(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract CarryFixture {
+                struct Leaf { uint256 id; }
+                function truncate(Leaf[] memory leaves, uint256 count) internal pure {
+                    assembly ("memory-safe") {
+                        mstore(leaves, count)
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Carry.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Carry.sol", "CarryFixture")
+        lean = importer.render_module(ast, "Carry.sol", "CarryFixture", "DirectImport", True)
+        self.assertIn('externals := ["leaves", "count"]', lean)
+        self.assertIn(".mstore (.read (.external 0)) (.read (.external 1))", lean)
+
     def test_imports_bytes_memory_and_contract_bindings(self):
         source = """
             pragma solidity ^0.8.28;

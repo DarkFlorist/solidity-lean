@@ -2536,7 +2536,13 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
             or node.get("typeDescriptions", {}).get("typeString", "").startswith("contract ")
             or (
                 node.get("storageLocation") == "memory"
-                and node.get("typeDescriptions", {}).get("typeString") == "bytes"
+                and (
+                    node.get("typeDescriptions", {}).get("typeString") == "bytes"
+                    or (
+                        node.get("typeName", {}).get("nodeType") == "ArrayTypeName"
+                        and node["typeName"].get("length") is None
+                    )
+                )
             )
         )
         and not node.get("stateVariable")

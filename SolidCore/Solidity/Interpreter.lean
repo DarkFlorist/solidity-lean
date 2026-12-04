@@ -9991,10 +9991,13 @@ private def inlineYulBinding (runtime : Runtime) (name : String) :
             (List.replicate (memoryRoundUpWord bytes.length - bytes.length) 0)
           let encoded := wordToBytesBE wordBytes bytes.length ++ bytes ++ tail
           pure (address, some (id, address, encoded))
+      | some address, some (.dynamicArray values) =>
+          -- Expose only the length word. Array elements remain typed memory objects.
+          pure (address, some (id, address, wordToBytesBE wordBytes values.length))
       | _, _ => .error .typeMismatch
   | value => pure (← value.expectWord, none)
 
-private def persistYulBytes (memory : InlineYul.Memory) (runtime : Runtime)
+private def persistYulAllocation (memory : InlineYul.Memory) (runtime : Runtime)
     (binding : Nat × Nat × List Byte) : Option Runtime := do
   let (id, address, before) := binding
   let encoded ← memory.allocated.lookup address
@@ -10002,11 +10005,18 @@ private def persistYulBytes (memory : InlineYul.Memory) (runtime : Runtime)
     pure runtime
   else
     let size := bytesToWordBE (encoded.take wordBytes)
-    let payload := encoded.drop wordBytes
-    if size > payload.length then none
-    else some { runtime with
-      memory := MemoryMap.insertLoop runtime.memory id (.bytes (payload.take size))
-      yulBytesTails := (id, payload.drop size) :: runtime.yulBytesTails.filter (·.1 != id) }
+    match runtime.loadMemory? id with
+    | some (.bytes _) =>
+        let payload := encoded.drop wordBytes
+        if size > payload.length then none
+        else some { runtime with
+          memory := MemoryMap.insertLoop runtime.memory id (.bytes (payload.take size))
+          yulBytesTails := (id, payload.drop size) :: runtime.yulBytesTails.filter (·.1 != id) }
+    | some (.dynamicArray values) =>
+        if size > values.length then none
+        else some { runtime with
+          memory := MemoryMap.insertLoop runtime.memory id (.dynamicArray (values.take size)) }
+    | _ => none
 
 private def evalInlineYul (context : Context) (runtime : Runtime)
     (assembly : InlineYul.Block) : SolI Result := do
@@ -10037,7 +10047,7 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
           let writes := (assembly.externals.zip outputs.toList).zipIdx.filter
             (fun (_, index) => assembly.writesExternal index)
           let result : Option Runtime := do
-            let updated ← allocations.foldlM (persistYulBytes memory)
+            let updated ← allocations.foldlM (persistYulAllocation memory)
               { updated with scratch := memory.scratch, yulTemporaryMemory := memory.temporary }
             writes.foldlM (fun current ((name, word), _) =>
               current.assignLocalRaw? name (.word word)) updated

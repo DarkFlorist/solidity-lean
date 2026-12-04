@@ -11346,7 +11346,7 @@ def checkStmt (env : CheckEnv) :
         let supported := match env.lookupVar? name with
           | some (.uint 256) => true
           | some .bool => assembly.writesCanonicalBool index
-          | some .bytes =>
+          | some .bytes | some (.array _ none) =>
               env.lookupLocalDataLocation? name == some .memory && !assembly.writesExternal index
           | some (.address _) => assembly.writesCanonicalAddress index
           | some (.bytesN 32) | some (.fixedBytes 32) =>

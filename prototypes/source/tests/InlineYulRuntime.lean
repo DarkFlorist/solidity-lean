@@ -336,3 +336,32 @@ private def checksRawAbiReturn (fallback : Bool) : Bool :=
           ordinary.success && ordinary.output.isEmpty && ordinary.state.rawReturnData?.isNone
       | none => false
   | none => false
+
+private def checksArrayLengthWrite (size : Nat) : Bool :=
+  let (runtime, leaf) := (Runtime.ofState State.empty).allocMemory (.tuple [.word 42])
+  let (runtime, leaves) := runtime.allocMemory (.dynamicArray [leaf, leaf])
+  let runtime := runtime.declareLocal "leaves" leaves
+  let runtime := runtime.declareLocal "alias" leaves
+  let runtime := runtime.declareLocal "length" (.word 0)
+  let assembly : InlineYul.Block :=
+    { externals := ["leaves", "alias", "length"]
+      body :=
+        [.mstore (.read (.external 0)) (.literal size),
+         .assign (.external 2) (.mload (.read (.external 1)))] }
+  let context := Context.empty
+  match SolI.runFromContext 1 context (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
+  | .ok (.normal updated) =>
+      match updated.lookupLocal? "length", updated.derefMemoryValue leaves with
+      | some (.word length), .ok (.dynamicArray values) =>
+          size ≤ 2 && length == size && values.length == size &&
+          values.all (fun value => match updated.derefMemoryValue value with
+            | .ok (.tuple [.word 42]) => true
+            | _ => false)
+      | _, _ => false
+  | .ok (.reverted _ .typeMismatch) => size > 2
+  | _ => false
+
+#guard checksArrayLengthWrite 0
+#guard checksArrayLengthWrite 1
+#guard checksArrayLengthWrite 2
+#guard checksArrayLengthWrite 3
