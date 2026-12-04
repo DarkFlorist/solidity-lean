@@ -799,32 +799,6 @@ def ModifierInvocations.dropBaseConstructorInvocations
       else
         invocation :: tail
 
-/-- Qualified-constant `ConstantEnv` entries for reads through a type name.
-    For every contract/library `decl`, every constant reachable through it (its
-    own + inherited, in C3 order) is registered under the joined key
-    `decl.name . const` — so `Base.K`, `L.LK`, and even `Derived.K` (a constant
-    inherited into `Derived`) all resolve to the constant's initializer. -/
-def ContractDecl.qualifiedConstantEntries (contracts : List ContractDecl)
-    (decl : ContractDecl) : ConstantEnv :=
-  let order :=
-    match ContractDecl.dispatchOrder? contracts decl with
-    | some order => order
-    | none => [decl]
-  concatMapList
-    (fun c =>
-      (ContractDecl.directStateVars c).filterMap
-        (fun sv =>
-          match StateVarDecl.constantEntry? sv with
-          | some (_, ty, e) =>
-              some
-                (qualifiedConstantKey (pathOfName decl.name) sv.name, ty, e)
-          | none => none))
-    order
-
-def ContractDecls.qualifiedConstantEntries (contracts : List ContractDecl) :
-    ConstantEnv :=
-  concatMapList (ContractDecl.qualifiedConstantEntries contracts) contracts
-
 /-- Constants visible (unqualified) in `decl`'s OWN lexical scope: `decl`'s own
     contract-level constants plus those inherited from its base contracts, in
     C3 order (most-derived-first, so `decl`'s own constant shadows an inherited
@@ -845,6 +819,33 @@ def ContractDecl.scopedConstantEntries (contracts : List ContractDecl)
     (fun c =>
       (ContractDecl.directStateVars c).filterMap StateVarDecl.constantEntry?)
     order
+
+/-- Qualified-constant `ConstantEnv` entries for reads through a type name.
+    For every contract/library `decl`, every constant reachable through it (its
+    own + inherited, in C3 order) is registered under the joined key
+    `decl.name . const` — so `Base.K`, `L.LK`, and even `Derived.K` (a constant
+    inherited into `Derived`) all resolve to the constant's initializer. -/
+def ContractDecl.qualifiedConstantEntries (contracts : List ContractDecl)
+    (decl : ContractDecl) : ConstantEnv :=
+  let order :=
+    match ContractDecl.dispatchOrder? contracts decl with
+    | some order => order
+    | none => [decl]
+  concatMapList
+    (fun c =>
+      (ContractDecl.directStateVars c).filterMap
+        (fun sv =>
+          match StateVarDecl.constantEntry? sv with
+          | some (_, ty, e) =>
+              some
+                (qualifiedConstantKey (pathOfName decl.name) sv.name, ty,
+                  Expr.inlineConstants (ContractDecl.scopedConstantEntries contracts c) e)
+          | none => none))
+    order
+
+def ContractDecls.qualifiedConstantEntries (contracts : List ContractDecl) :
+    ConstantEnv :=
+  concatMapList (ContractDecl.qualifiedConstantEntries contracts) contracts
 
 /-- Names of NON-constant state variables visible (unqualified) in `decl`'s OWN
     lexical scope: `decl`'s own storage / transient / immutable state variables
