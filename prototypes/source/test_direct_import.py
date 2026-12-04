@@ -392,6 +392,32 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn(".assign (.external 1) (.read (.external 0))", lean)
         self.assertIn('externals := ["store", "result"], storageSlots := [0, 1], storageSlotReads := [0]', lean)
 
+    def test_qualifies_nested_struct_fields_in_external_abi_types(self):
+        sources = {
+            "Permit.sol": """
+                pragma solidity ^0.8.28;
+                interface IPermit {
+                    struct Token { address token; uint256 amount; }
+                    struct Permit { Token[] tokens; uint256 nonce; }
+                }
+            """,
+            "Consumer.sol": """
+                pragma solidity ^0.8.28;
+                import {IPermit} from "./Permit.sol";
+                contract Consumer {
+                    struct Token { bool unrelated; }
+                    function digest(IPermit.Permit calldata permit) external pure returns (bytes32) {
+                        return keccak256(abi.encode(permit));
+                    }
+                }
+            """,
+        }
+        output = compile_solc(self.compiler, sources, {"*": {"": ["ast"]}})
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Consumer.sol", "Consumer")
+        lean = importer.render_module(ast, "Consumer.sol", "Consumer", "DirectImport", True)
+        self.assertIn('Ty.array (Ty.user ({ segments := ["IPermit", "Token"] })) (none)', lean)
+
     def test_imports_native_keccak_and_pop(self):
         source = """
             pragma solidity ^0.8.28;
