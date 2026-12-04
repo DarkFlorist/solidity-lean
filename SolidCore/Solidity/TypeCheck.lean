@@ -11343,7 +11343,9 @@ def checkStmt (env : CheckEnv) :
       Except.error (TypeError.unsupported "inline assembly")
   | stmt@(Solidity.Stmt.inlineYul assembly) => do
       for (name, index) in assembly.externals.zipIdx do
-        let supported := match env.lookupVar? name with
+        let supported :=
+          if assembly.storageSlots.contains index then env.isLocalStorageRef name
+          else match env.lookupVar? name with
           | some (.uint 256) => true
           | some (.uint bits) => assembly.writesCanonicalUint index bits
           | some .bool => assembly.writesCanonicalBool index
@@ -11357,6 +11359,10 @@ def checkStmt (env : CheckEnv) :
           | _ => false
         require (env.isLocalName name && supported)
           (TypeError.unsupported ("unsupported inline Yul local binding: " ++ name))
+      require (assembly.storageSlots.all (· < assembly.externals.length) &&
+          assembly.storageSlots.eraseDups.length == assembly.storageSlots.length &&
+          assembly.storageSlotReads.all assembly.storageSlots.contains)
+        (TypeError.unsupported "invalid inline Yul storage bindings")
       require (assembly.externals.eraseDups.length == assembly.externals.length)
         (TypeError.unsupported "duplicate inline Yul binding")
       if assembly.hostEffect == 2 then
@@ -13668,8 +13674,12 @@ def Stmt.pointerReturnFlowFuel :
   | fuel + 1, env, requirements, placeholder, assigned,
       Solidity.Stmt.unchecked body =>
       Stmt.pointerReturnFlowFuel fuel env requirements placeholder assigned body
-  | _ + 1, _, _, _, assigned, Solidity.Stmt.inlineYul assembly =>
-      { normal? := if assembly.alwaysReverts then none else some assigned }
+  | _ + 1, _, requirements, _, assigned, Solidity.Stmt.inlineYul assembly =>
+      let unsafeRead := assembly.readStorageSlotNames.any fun name =>
+        requirements.named.contains name && !assigned.contains name
+      let assigned := assembly.definitelyAssignedSlots.foldl PointerReturnAssigned.add assigned
+      { normal? := if assembly.alwaysReverts then none else some assigned
+        unsafeReturn := unsafeRead }
   | _ + 1, _, _, _, _, Solidity.Stmt.inlineAssembly _ =>
       { unsafeReturn := true }
   | fuel + 1, env, requirements, placeholder, assigned,
@@ -14115,8 +14125,11 @@ def Stmt.pointerLocalFlowFuel :
   | fuel + 1, name, assigned,
       Solidity.Stmt.unchecked body =>
       Stmt.pointerLocalFlowFuel fuel name assigned body
-  | _ + 1, _, assigned, Solidity.Stmt.inlineYul assembly =>
-      { normal? := if assembly.alwaysReverts then none else some assigned }
+  | _ + 1, name, assigned, Solidity.Stmt.inlineYul assembly =>
+      let unsafeRead := assembly.readStorageSlotNames.contains name && !assigned.contains name
+      let assigned := assembly.definitelyAssignedSlots.foldl PointerReturnAssigned.add assigned
+      { normal? := if assembly.alwaysReverts then none else some assigned
+        unsafeReturn := unsafeRead }
   | _ + 1, _, _, Solidity.Stmt.inlineAssembly _ =>
       { unsafeReturn := true }
   | _ + 1, _, assigned, Solidity.Stmt.modifierPlaceholder =>

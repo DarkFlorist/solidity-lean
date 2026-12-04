@@ -40,6 +40,7 @@ FUNCTION_PARAM_COUNT_BY_ID: dict[int, int] = {}
 # to an ordinary internal call of that operator function.
 FUNCTION_NAME_BY_ID: dict[int, str] = {}
 YUL_WORD_BINDINGS_BY_ID: dict[int, str] = {}
+YUL_STORAGE_BINDINGS_BY_ID: dict[int, str] = {}
 # Linker names affect references and Lean declaration keys. The compiler AST
 # keeps the original declaration names and IDs.
 CONTRACT_NAMES_BY_ID: dict[int, str] = {}
@@ -1615,22 +1616,34 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
         {reference["declaration"] for reference in external_references}
     ))}
     references: dict[str, tuple[int, str]] = {}
+    storage_slots: set[int] = set()
+    storage_reads: set[int] = set()
+    binding_names: dict[int, str] = {}
     for reference in external_references:
         declaration = reference["declaration"]
-        name = YUL_WORD_BINDINGS_BY_ID.get(declaration)
-        if (name is None or reference["valueSize"] != 1 or reference["isSlot"]
-                or reference["isOffset"] or reference.get("suffix")):
-            reject("unsupported Solidity local reference or reference suffix")
         index = externals[declaration]
+        suffix = reference.get("suffix")
+        if reference["valueSize"] != 1 or reference["isOffset"]:
+            reject("unsupported Solidity local reference or reference suffix")
+        if reference["isSlot"] and suffix == "slot":
+            name = YUL_STORAGE_BINDINGS_BY_ID.get(declaration)
+            storage_slots.add(index)
+        elif not reference["isSlot"] and not suffix:
+            name = YUL_WORD_BINDINGS_BY_ID.get(declaration)
+        else:
+            name = None
+        if name is None:
+            reject("unsupported Solidity local reference or reference suffix")
+        binding_names[index] = name
         source_span = reference["src"]
         if source_span in references:
             reject("duplicate Solidity reference")
-        references[source_span] = (index, name)
+        references[source_span] = (index, f"{name}.slot" if index in storage_slots else name)
 
     locals_: set[str] = set()
     seen_references: set[str] = set()
 
-    def ref(identifier: dict[str, Any]) -> str:
+    def ref(identifier: dict[str, Any], *, assignment: bool = False) -> str:
         name = identifier["name"]
         source_span = identifier["src"]
         if identifier["nodeType"] != "YulIdentifier":
@@ -1639,6 +1652,8 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
             index, expected = references[source_span]
             if name != expected:
                 reject("Solidity reference does not match its declaration")
+            if index in storage_slots and not assignment:
+                storage_reads.add(index)
             seen_references.add(source_span)
             return f"(.external {index})"
         if name not in locals_:
@@ -1695,7 +1710,7 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
                 locals_.add(name)
             elif kind == "YulAssignment" and len(statement["variableNames"]) == 1:
                 rhs = expr(statement["value"])
-                body.append(f".assign {ref(statement['variableNames'][0])} {rhs}")
+                body.append(f".assign {ref(statement['variableNames'][0], assignment=True)} {rhs}")
             elif kind == "YulIf":
                 condition = expr(statement["condition"])
                 branch = render_stmts(statement["body"]["statements"])
@@ -1736,8 +1751,10 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
     body = render_stmts(block["statements"])
     if seen_references != references.keys():
         reject("unused Solidity reference metadata")
-    bindings = lean_list([lean_string(YUL_WORD_BINDINGS_BY_ID[key]) for key in externals])
-    return f"Stmt.inlineYul {{ externals := {bindings}, body := {lean_list(body)} }}"
+    bindings = lean_list([lean_string(binding_names[index]) for index in range(len(externals))])
+    slots = f", storageSlots := {lean_list(list(map(str, sorted(storage_slots))))}" if storage_slots else ""
+    reads = f", storageSlotReads := {lean_list(list(map(str, sorted(storage_reads))))}" if storage_reads else ""
+    return f"Stmt.inlineYul {{ externals := {bindings}{slots}{reads}, body := {lean_list(body)} }}"
 
 
 def stmt_from_node(node: dict[str, Any]) -> str:
@@ -2508,6 +2525,7 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
     global FUNCTION_PARAM_COUNT_BY_ID
     global FUNCTION_NAME_BY_ID
     global YUL_WORD_BINDINGS_BY_ID
+    global YUL_STORAGE_BINDINGS_BY_ID
     global CONTRACT_NAMES_BY_ID
     global TYPE_PATHS_BY_ID
     global SOURCE_NAMESPACE_IDS
@@ -2553,6 +2571,13 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
                 )
             )
         )
+        and not node.get("stateVariable")
+    }
+    YUL_STORAGE_BINDINGS_BY_ID = {
+        node["id"]: node["name"]
+        for node in ast_objects(ast)
+        if node.get("nodeType") == "VariableDeclaration"
+        and node.get("storageLocation") == "storage"
         and not node.get("stateVariable")
     }
     guard_no_unsupported_nodes(ast)

@@ -365,6 +365,33 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn(".assign (.external 1) (.binary .shr (.literal 8)", lean)
         self.assertIn("body := [.invalid]", lean)
 
+    def test_imports_native_storage_slot_assignment(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract SlotFixture {
+                struct Cell { uint256 value; }
+                function cell(bytes32 slot) internal pure returns (Cell storage result) {
+                    assembly ("memory-safe") {
+                        result.slot := slot
+                    }
+                }
+                function copy(Cell storage store) internal pure returns (Cell storage result) {
+                    assembly ("memory-safe") {
+                        result.slot := store.slot
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Slot.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Slot.sol", "SlotFixture")
+        lean = importer.render_module(ast, "Slot.sol", "SlotFixture", "DirectImport", True)
+        self.assertIn('externals := ["slot", "result"], storageSlots := [1]', lean)
+        self.assertIn(".assign (.external 1) (.read (.external 0))", lean)
+        self.assertIn('externals := ["store", "result"], storageSlots := [0, 1], storageSlotReads := [0]', lean)
+
     def test_imports_bytes_memory_and_contract_bindings(self):
         source = """
             pragma solidity ^0.8.28;

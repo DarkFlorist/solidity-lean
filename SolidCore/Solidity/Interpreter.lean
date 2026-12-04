@@ -8860,7 +8860,7 @@ inductive ScratchWrite where
 inductive Stmt where
   | scratchWrite : ScratchWrite -> Nat -> Expr -> Stmt
   | skip : Stmt
-  | inlineYul : InlineYul.Block -> Stmt
+  | inlineYul (assembly : InlineYul.Block) (slotLayouts : List (Nat × StorageLayout) := []) : Stmt
   | block : List Stmt -> Stmt
   | varDecl : Ty -> String -> Option Expr -> Stmt
   | memoryVarDecl : Ty -> String -> Option Expr -> Stmt
@@ -9441,7 +9441,7 @@ def Stmt.normalizeStorageValueUses : Stmt -> Stmt
   | Stmt.selfdestruct expr =>
       Stmt.selfdestruct
         (Expr.normalizeStorageValueUses StoragePosition.pointerUse expr)
-  | Stmt.inlineYul assembly => Stmt.inlineYul assembly
+  | Stmt.inlineYul assembly layouts => Stmt.inlineYul assembly layouts
   | Stmt.checked stmt => Stmt.checked stmt.normalizeStorageValueUses
   | Stmt.unchecked stmt => Stmt.unchecked stmt.normalizeStorageValueUses
 
@@ -10044,12 +10044,22 @@ private def Runtime.acceptsYulFreePointer (runtime : Runtime) (pointer : Nat) : 
     | none => false
 
 private def evalInlineYul (context : Context) (runtime : Runtime)
-    (assembly : InlineYul.Block) : SolI Result := do
+    (assembly : InlineYul.Block) (slotLayouts : List (Nat × StorageLayout)) : SolI Result := do
   let inputs : Except RevertData _ := assembly.externals.zipIdx.mapM fun (name, index) => do
-    let input ← inlineYulBinding runtime name
-    if input.2.isSome && assembly.writesExternal index then
-      .error .typeMismatch
-    else pure input
+    if assembly.storageSlots.contains index then
+      if (slotLayouts.lookup index).isNone then .error .typeMismatch
+      else if assembly.storageSlotReads.contains index then
+        match runtime.lookupStorageBase? name with
+        | some base => pure (← runtime.storageBasePathSlotValue context base [], none)
+        | none => .error .typeMismatch
+      else
+        -- A word-sized result can never equal the unwritten sentinel.
+        pure (Shared.wordModulus, none)
+    else
+      let input ← inlineYulBinding runtime name
+      if input.2.isSome && assembly.writesExternal index then
+        .error .typeMismatch
+      else pure input
   match inputs with
   | .error error => pure (.reverted runtime error)
   | .ok inputs =>
@@ -10079,8 +10089,12 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
                 !updated.acceptsYulFreePointer memory.freePointer then none
             else
               let updated := { updated with nextMemoryByte := memory.freePointer }
-              writes.foldlM (fun current ((name, word), _) =>
-                current.assignLocalRaw? name (.word word)) updated
+              writes.foldlM (fun current ((name, word), index) =>
+                match slotLayouts.lookup index with
+                | some layout =>
+                    if word == Shared.wordModulus then some current
+                    else current.assignStorageRefValue? name (.storageSlotRef word layout)
+                | none => current.assignLocalRaw? name (.word word)) updated
           match result with
           | some finalRuntime => pure (.normal finalRuntime)
           | none => pure (.reverted updated .typeMismatch)
@@ -10094,7 +10108,7 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
   | fuel + 1 => fun stmt =>
       match stmt with
       | Stmt.skip => pure (Result.normal runtime)
-      | Stmt.inlineYul assembly => evalInlineYul context runtime assembly
+      | Stmt.inlineYul assembly layouts => evalInlineYul context runtime assembly layouts
       | Stmt.block body => do
           let result ← Stmt.evalList fuel table context runtime.pushScope body
           pure (result.mapRuntime Runtime.popScope)

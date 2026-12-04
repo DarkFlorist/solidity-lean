@@ -3657,7 +3657,15 @@ def Stmt.lowerCore? (internalFuel : Nat) (ctx? : Option StmtLoweringCtx)
       some (.bindRawSlot name layout base)
   | Stmt.empty => some SolidCore.Solidity.Source.Stmt.skip
   | Stmt.inlineAssembly "" => some SolidCore.Solidity.Source.Stmt.skip
-  | Stmt.inlineYul assembly => some (.inlineYul assembly)
+  | Stmt.inlineYul assembly => do
+      let layouts ← assembly.storageSlots.mapM fun index => do
+        let ctx ← ctx?
+        let name ← assembly.externals[index]?
+        if !StorageRefEnv.isStorageRef ctx.storageRefEnv name then none else some ()
+        let ty ← TypeEnv.lookup? ctx.env name
+        let layout ← Ty.toCoreStorageLayout? ty
+        some (index, layout)
+      some (.inlineYul assembly layouts)
   -- Solidity accepts the special base-dispatch namespace as a bare
   -- expression statement (`super;`). Merely evaluating that namespace has
   -- no runtime effect; only a member call such as `super.f()` dispatches.

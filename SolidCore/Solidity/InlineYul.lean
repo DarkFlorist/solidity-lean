@@ -69,6 +69,8 @@ inductive Stmt where
 
 structure Block where
   externals : List String
+  storageSlots : List Nat := []
+  storageSlotReads : List Nat := []
   body : List Stmt
   deriving Repr
 
@@ -82,6 +84,7 @@ inductive Error where
   | unavailableHost
   | returndataBounds
   | invalidOpcode
+  | storageSlotRead (index : Nat)
   | invalidTopicCount (count : Nat)
   | exhaustedTraversal
   deriving Repr
@@ -335,42 +338,45 @@ private def Ref.check (externals : Nat) (locals : List String) : Ref → Except 
   | .external index =>
       if index < externals then pure () else throw (.unknownExternal index)
 
-private def Expr.check (externals : Nat) (locals : List String) : Expr → Except Error Unit
+private def Expr.check (externals : Nat) (storageSlots : List Nat) (locals : List String) : Expr → Except Error Unit
   | .literal _ | .gas | .address | .calldatasize | .returndatasize => pure ()
-  | .read ref => ref.check externals locals
-  | .bitNot value | .isZero value | .mload value | .calldataload value => value.check externals locals
+  | .read ref => do
+      if let .external index := ref then
+        if storageSlots.contains index then throw (.storageSlotRead index)
+      ref.check externals locals
+  | .bitNot value | .isZero value | .mload value | .calldataload value => value.check externals storageSlots locals
   | .binary _ left right => do
-      left.check externals locals
-      right.check externals locals
+      left.check externals storageSlots locals
+      right.check externals storageSlots locals
   | .mulmod left right modulus => do
-      left.check externals locals
-      right.check externals locals
-      modulus.check externals locals
+      left.check externals storageSlots locals
+      right.check externals storageSlots locals
+      modulus.check externals storageSlots locals
   | .staticcall gasExpr target inOffset inSize outOffset outSize
   | .delegatecall gasExpr target inOffset inSize outOffset outSize => do
-      gasExpr.check externals locals
-      target.check externals locals
-      inOffset.check externals locals
-      inSize.check externals locals
-      outOffset.check externals locals
-      outSize.check externals locals
+      gasExpr.check externals storageSlots locals
+      target.check externals storageSlots locals
+      inOffset.check externals storageSlots locals
+      inSize.check externals storageSlots locals
+      outOffset.check externals storageSlots locals
+      outSize.check externals storageSlots locals
   | .call gasExpr target value inOffset inSize outOffset outSize => do
-      gasExpr.check externals locals
-      target.check externals locals
-      value.check externals locals
-      inOffset.check externals locals
-      inSize.check externals locals
-      outOffset.check externals locals
-      outSize.check externals locals
+      gasExpr.check externals storageSlots locals
+      target.check externals storageSlots locals
+      value.check externals storageSlots locals
+      inOffset.check externals storageSlots locals
+      inSize.check externals storageSlots locals
+      outOffset.check externals storageSlots locals
+      outSize.check externals storageSlots locals
   | .create value offset size => do
-      value.check externals locals
-      offset.check externals locals
-      size.check externals locals
+      value.check externals storageSlots locals
+      offset.check externals storageSlots locals
+      size.check externals storageSlots locals
   | .create2 value offset size salt => do
-      value.check externals locals
-      offset.check externals locals
-      size.check externals locals
-      salt.check externals locals
+      value.check externals storageSlots locals
+      offset.check externals storageSlots locals
+      size.check externals storageSlots locals
+      salt.check externals storageSlots locals
 
 mutual
 
@@ -386,7 +392,7 @@ termination_by stmts => sizeOf stmts
 
 end
 
-private def checkStmts (externals : Nat) :
+private def checkStmts (externals : Nat) (storageSlots : List Nat) :
     Nat → List String → List Stmt → Except Error Unit
   | _, _, [] => pure ()
   | 0, _, _ => throw .exhaustedTraversal
@@ -394,43 +400,53 @@ private def checkStmts (externals : Nat) :
       match stmt with
       | .declare name value =>
           if locals.contains name then throw (.duplicateLocal name)
-          value.check externals locals
-          checkStmts externals fuel (name :: locals) rest
+          value.check externals storageSlots locals
+          checkStmts externals storageSlots fuel (name :: locals) rest
       | .assign target value =>
-          value.check externals locals
+          value.check externals storageSlots locals
           target.check externals locals
-          checkStmts externals fuel locals rest
+          checkStmts externals storageSlots fuel locals rest
       | .mstore offset value | .mstore8 offset value | .returnBytes offset value | .revert offset value =>
-          offset.check externals locals
-          value.check externals locals
-          checkStmts externals fuel locals rest
+          offset.check externals storageSlots locals
+          value.check externals storageSlots locals
+          checkStmts externals storageSlots fuel locals rest
       | .returndataCopy target offset size | .mcopy target offset size
       | .calldataCopy target offset size =>
-          target.check externals locals
-          offset.check externals locals
-          size.check externals locals
-          checkStmts externals fuel locals rest
+          target.check externals storageSlots locals
+          offset.check externals storageSlots locals
+          size.check externals storageSlots locals
+          checkStmts externals storageSlots fuel locals rest
       | .extcodecopy account target offset size =>
-          account.check externals locals
-          target.check externals locals
-          offset.check externals locals
-          size.check externals locals
-          checkStmts externals fuel locals rest
+          account.check externals storageSlots locals
+          target.check externals storageSlots locals
+          offset.check externals storageSlots locals
+          size.check externals storageSlots locals
+          checkStmts externals storageSlots fuel locals rest
       | .log offset size topics => do
           if topics.length > 4 then throw (.invalidTopicCount topics.length)
-          offset.check externals locals
-          size.check externals locals
+          offset.check externals storageSlots locals
+          size.check externals storageSlots locals
           for topic in topics do
-            topic.check externals locals
-          checkStmts externals fuel locals rest
-      | .invalid => checkStmts externals fuel locals rest
+            topic.check externals storageSlots locals
+          checkStmts externals storageSlots fuel locals rest
+      | .invalid => checkStmts externals storageSlots fuel locals rest
       | .ifThen condition body =>
-          condition.check externals locals
-          checkStmts externals fuel locals body
-          checkStmts externals fuel locals rest
+          condition.check externals storageSlots locals
+          checkStmts externals storageSlots fuel locals body
+          checkStmts externals storageSlots fuel locals rest
 
 def Block.check (assembly : Block) : Except Error Unit :=
-  checkStmts assembly.externals.length (stmtCount assembly.body) [] assembly.body
+  let writeOnly := assembly.storageSlots.filter (fun index => !assembly.storageSlotReads.contains index)
+  checkStmts assembly.externals.length writeOnly (stmtCount assembly.body) [] assembly.body
+
+def Block.readStorageSlotNames (assembly : Block) : List String :=
+  assembly.storageSlotReads.filterMap (fun index => assembly.externals[index]?)
+
+def Block.definitelyAssignedSlots (assembly : Block) : List String :=
+  assembly.body.filterMap fun
+    | .assign (.external index) _ =>
+        if assembly.storageSlots.contains index then assembly.externals[index]? else none
+    | _ => none
 
 private def allStmts : Nat → List Stmt → List Stmt
   | 0, _ | _, [] => []

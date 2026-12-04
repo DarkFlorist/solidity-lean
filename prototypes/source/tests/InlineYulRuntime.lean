@@ -456,3 +456,39 @@ private def checksModExpBytesReclaim : Bool :=
   | _ => false
 
 #guard checksModExpBytesReclaim
+
+private def checksNativeSlotBinding (assignSlot : Bool) : Bool :=
+  let context := Context.empty
+  let layout : StorageLayout := .struct [.scalar .uint256]
+  let rt := (Runtime.ofState State.empty).declareLocal "slot" (.word 0xcafe)
+  let rt := rt.declareLocal "result" (.storageSlotRef 0xbeef layout)
+  let assembly : InlineYul.Block :=
+    { externals := ["slot", "result"], storageSlots := [1]
+      body := [.ifThen (.literal (if assignSlot then 1 else 0))
+        [.assign (.external 1) (.read (.external 0))]] }
+  match SolI.runFromContext 1 context (Stmt.eval 1 [] context rt (.inlineYul assembly [(1, layout)])) with
+  | .ok (.normal out) =>
+      match out.lookupLocal? "result" with
+      | some (.storageSlotRef slot shape) =>
+          slot == (if assignSlot then 0xcafe else 0xbeef) && shape == layout
+      | _ => false
+  | _ => false
+
+#guard checksNativeSlotBinding true
+#guard checksNativeSlotBinding false
+
+#guard
+  let context := Context.empty
+  let layout : StorageLayout := .struct [.scalar .uint256]
+  let rt := (Runtime.ofState State.empty).declareLocal "source" (.storageSlotRef 0xcafe layout)
+  let rt := rt.declareLocal "result" (.storageRef "")
+  let assembly : InlineYul.Block :=
+    { externals := ["source", "result"], storageSlots := [0, 1], storageSlotReads := [0]
+      body := [.assign (.external 1) (.read (.external 0))] }
+  match SolI.runFromContext 1 context
+      (Stmt.eval 1 [] context rt (.inlineYul assembly [(0, layout), (1, layout)])) with
+  | .ok (.normal out) =>
+      match out.lookupLocal? "result" with
+      | some (.storageSlotRef 0xcafe shape) => shape == layout
+      | _ => false
+  | _ => false
