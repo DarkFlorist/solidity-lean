@@ -664,9 +664,10 @@ open SolidCore.Solidity in
 #eval IO.println <| match TypeCheck.TypecheckedInput.checkedSourceUnit
     SolidCore.Solidity.DirectImportAudit.importedSourceUnit with
   | .error e => "typecheck: " ++ reprStr e
-  | .ok _ =>
-    match TypeCheck.CheckedInput.contract
-        SolidCore.Solidity.DirectImportAudit.importedSourceUnit {lean_string(contract)} with
+  | .ok checked =>
+    match (do
+        let program ← TypeCheck.CheckedProgram.fromChecked checked
+        TypeCheck.CheckedProgram.contract program {lean_string(contract)}) with
     | .error e => "executable: " ++ reprStr e
     | .ok model => {constructor_result}
 '''
