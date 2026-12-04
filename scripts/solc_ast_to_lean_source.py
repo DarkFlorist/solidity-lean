@@ -1667,6 +1667,10 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
         if name in {"not", "iszero"} and len(arguments) == 1:
             op = "bitNot" if name == "not" else "isZero"
             return f"(.{op} {expr(arguments[0])})"
+        if name == "gas" and not arguments:
+            return ".gas"
+        if name == "staticcall" and len(arguments) == 6:
+            return "(.staticcall " + " ".join(map(expr, arguments)) + ")"
         if name == "mload" and len(arguments) == 1:
             return f"(.mload {expr(arguments[0])})"
         if name == "mulmod" and len(arguments) == 3:

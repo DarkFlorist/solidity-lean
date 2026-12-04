@@ -68,3 +68,27 @@ private def checksTemporaryMemory : Bool :=
   | _ => false
 
 #guard checksTemporaryMemory
+
+private def checksModExp : Bool :=
+  let context := { Context.empty with gasleft := 100000 }
+  let runtime := (Runtime.ofState State.empty).declareLocal "success" (.word 0)
+  let assembly : InlineYul.Block :=
+    { externals := ["success"]
+      body :=
+        [.mstore (.literal 0x80) (.literal 32),
+         .mstore (.literal 0xa0) (.literal 32),
+         .mstore (.literal 0xc0) (.literal 32),
+         .mstore (.literal 0xe0) (.literal 2),
+         .mstore (.literal 0x100) (.literal 10),
+         .mstore (.literal 0x120) (.literal 17),
+         .assign (.external 0)
+           (.staticcall .gas (.literal 5) (.literal 0x80) (.literal 192) (.literal 0) (.literal 32))] }
+  match SolI.runFromContext 4 context (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
+  | .ok (.normal updated) =>
+      match updated.lookupLocal? "success", updated.state.externalInteractions with
+      | some (.word 1), [.lowLevelCall call] =>
+          call.target == 5 && call.gas? == some 100000 && updated.loadScratchWord 0 == 4
+      | _, _ => false
+  | _ => false
+
+#guard checksModExp

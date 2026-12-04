@@ -11345,12 +11345,14 @@ def checkStmt (env : CheckEnv) :
       for (name, index) in assembly.externals.zipIdx do
         let supported := match env.lookupVar? name with
           | some (.uint 256) => true
-          | some .bool => !assembly.writesExternal index
+          | some .bool => assembly.writesCanonicalBool index
           | _ => false
         require (env.isLocalName name && supported)
-          (TypeError.unsupported ("inline Yul requires a local uint256 or read-only bool: " ++ name))
+          (TypeError.unsupported ("inline Yul requires a local uint256 or canonical bool: " ++ name))
       require (assembly.externals.eraseDups.length == assembly.externals.length)
         (TypeError.unsupported "duplicate inline Yul binding")
+      if assembly.usesHost then
+        requireCallMutabilityAllowed env .view
       match assembly.check with
       | .ok _ => Except.ok { source := stmt }
       | .error error => Except.error (TypeError.unsupported ("inline Yul: " ++ reprStr error))

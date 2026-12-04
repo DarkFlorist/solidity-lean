@@ -38,6 +38,8 @@ inductive Expr where
   | binary (op : BinaryOp) (left right : Expr)
   | mulmod (left right modulus : Expr)
   | mload (offset : Expr)
+  | gas
+  | staticcall (gas target inputOffset inputSize outputOffset outputSize : Expr)
   deriving Repr
 
 inductive Stmt where
@@ -59,6 +61,7 @@ inductive Error where
   | unknownExternal (index : Nat)
   | duplicateLocal (name : String)
   | memoryBounds (offset size : Nat)
+  | unavailableHost
   deriving Repr
 
 def scratchSize : Nat := 64
@@ -86,19 +89,21 @@ def Memory.readBytes (memory : Memory) (offset size : Nat) : Except Error (List 
 def Memory.readWord (memory : Memory) (offset : Nat) : Except Error Word :=
   Precompile.bytesToWordBE <$> memory.readBytes offset 32
 
+private def Memory.writable (memory : Memory) (offset size : Nat) : Bool :=
+  size == 0 || offset + size ≤ scratchSize || max 0x80 memory.freePointer ≤ offset
+
 def Memory.writeBytes (memory : Memory) (offset : Nat) (bytes : List Nat) : Except Error Memory :=
   let finish := offset + bytes.length
-  if bytes.isEmpty then pure memory
+  if !memory.writable offset bytes.length then throw (.memoryBounds offset bytes.length)
+  else if bytes.isEmpty then pure memory
   else if finish ≤ scratchSize then
     pure { memory with scratch := paddedPrefix offset memory.scratch ++
       bytes ++ memory.scratch.drop finish }
-  else if max 0x80 memory.freePointer ≤ offset then
+  else
     let written := bytes.zipIdx.map fun (byte, i) => (offset + i, byte)
     let previous := memory.temporary.filter fun (address, _) =>
       address < offset || finish ≤ address
     pure { memory with temporary := written ++ previous }
-  else
-    throw (.memoryBounds offset bytes.length)
 
 def Memory.writeWord (memory : Memory) (offset : Nat) (word : Word) : Except Error Memory :=
   memory.writeBytes offset (Precompile.wordBytesBE word)
@@ -127,22 +132,75 @@ private def Frame.assign (frame : Frame) (target : Ref) (value : Word) :
   | .external index =>
       pure { frame with externals := frame.externals.set! index value }
 
-private def Expr.eval (frame : Frame) : Expr → Except Error Word
+structure StaticRequest where
+  gas : Word
+  target : Word
+  input : List Nat
+
+structure StaticResponse where
+  success : Bool
+  output : List Nat
+
+structure Host (m : Type → Type) where
+  gas : m Word
+  staticcall : StaticRequest → m StaticResponse
+
+private abbrev EvalM (m : Type → Type) := StateT Frame (ExceptT Error m)
+
+private def fromExcept [Monad m] (result : Except Error α) : EvalM m α :=
+  match result with
+  | .ok value => pure value
+  | .error err => throw err
+
+private def hostAction [Monad m] (action : m α) : EvalM m α :=
+  fun frame => ExceptT.mk do
+    let value ← action
+    pure (.ok (value, frame))
+
+/-- The modeled buffers consist of reserved memory and the initialized
+temporary extent. Gaps within either extent are zero-filled. -/
+private def Memory.callInput (memory : Memory) (offset size : Word) :
+    Except Error (List Nat) :=
+  let finish := memory.temporary.foldl (fun hi (address, _) => max hi (address + 1)) 0
+  if size == 0 || offset + size ≤ 0x80 ||
+      (offset + size ≤ finish && size ≤ memory.temporary.length) then
+    memory.readBytes offset size
+  else throw (.memoryBounds offset size)
+
+private def Expr.eval [Monad m] (host : Host m) : Expr → EvalM m Word
   | .literal value => pure (norm value)
-  | .read ref => frame.read ref
-  | .bitNot value => return notWord (← value.eval frame)
-  | .isZero value => return iszeroWord (← value.eval frame)
+  | .read ref => do
+      fromExcept ((← get).read ref)
+  | .bitNot value => return notWord (← value.eval host)
+  | .isZero value => return iszeroWord (← value.eval host)
   | .binary op left right => do
-      let r ← right.eval frame
-      let l ← left.eval frame
+      let r ← right.eval host
+      let l ← left.eval host
       pure (op.eval l r)
   | .mulmod left right modulus => do
-      let m ← modulus.eval frame
-      let r ← right.eval frame
-      let l ← left.eval frame
-      pure (mulmodWord l r m)
+      let modValue ← modulus.eval host
+      let r ← right.eval host
+      let l ← left.eval host
+      pure (mulmodWord l r modValue)
   | .mload offset => do
-      frame.memory.readWord (← offset.eval frame)
+      let offset ← offset.eval host
+      fromExcept ((← get).memory.readWord offset)
+  | .gas => hostAction host.gas
+  | .staticcall gasExpr target inOffset inSize outOffset outSize => do
+      let outSize ← outSize.eval host
+      let outOffset ← outOffset.eval host
+      let inSize ← inSize.eval host
+      let inOffset ← inOffset.eval host
+      let target ← target.eval host
+      let gas ← gasExpr.eval host
+      let frame ← get
+      let input ← fromExcept (frame.memory.callInput inOffset inSize)
+      if !frame.memory.writable outOffset outSize then
+        throw (.memoryBounds outOffset outSize)
+      let response ← hostAction (host.staticcall { gas, target, input })
+      let memory ← fromExcept (frame.memory.writeBytes outOffset (response.output.take outSize))
+      set { frame with memory }
+      pure (if response.success then 1 else 0)
 
 private def Ref.check (externals : Nat) (locals : List String) : Ref → Except Error Unit
   | .local name =>
@@ -151,7 +209,7 @@ private def Ref.check (externals : Nat) (locals : List String) : Ref → Except 
       if index < externals then pure () else throw (.unknownExternal index)
 
 private def Expr.check (externals : Nat) (locals : List String) : Expr → Except Error Unit
-  | .literal _ => pure ()
+  | .literal _ | .gas => pure ()
   | .read ref => ref.check externals locals
   | .bitNot value | .isZero value | .mload value => value.check externals locals
   | .binary _ left right => do
@@ -161,6 +219,13 @@ private def Expr.check (externals : Nat) (locals : List String) : Expr → Excep
       left.check externals locals
       right.check externals locals
       modulus.check externals locals
+  | .staticcall gasExpr target inOffset inSize outOffset outSize => do
+      gasExpr.check externals locals
+      target.check externals locals
+      inOffset.check externals locals
+      inSize.check externals locals
+      outOffset.check externals locals
+      outSize.check externals locals
 
 private def checkStmts (externals : Nat) (locals : List String) : List Stmt → Except Error Unit
   | [] => pure ()
@@ -185,6 +250,29 @@ def Block.writesExternal (assembly : Block) (index : Nat) : Bool :=
     | .assign (.external target) _ => target == index
     | _ => false
 
+private def Expr.canonicalBool : Expr → Bool
+  | .literal value => value == 0 || value == 1
+  | .isZero _ | .binary .eq _ _ | .binary .lt _ _ | .binary .gt _ _ | .staticcall .. => true
+  | .binary .or left right => left.canonicalBool && right.canonicalBool
+  | _ => false
+
+def Block.writesCanonicalBool (assembly : Block) (index : Nat) : Bool :=
+  assembly.body.all fun
+    | .assign (.external target) value => target != index || value.canonicalBool
+    | _ => true
+
+private def Expr.usesHost : Expr → Bool
+  | .gas | .staticcall .. => true
+  | .bitNot value | .isZero value | .mload value => value.usesHost
+  | .binary _ left right => left.usesHost || right.usesHost
+  | .mulmod left right modulus => left.usesHost || right.usesHost || modulus.usesHost
+  | .literal _ | .read _ => false
+
+def Block.usesHost (assembly : Block) : Bool :=
+  assembly.body.any fun
+    | .declare _ value | .assign _ value => value.usesHost
+    | .mstore offset value | .revert offset value => offset.usesHost || value.usesHost
+
 def Block.alwaysReverts (assembly : Block) : Bool :=
   assembly.body.any fun
     | .revert .. => true
@@ -195,31 +283,44 @@ inductive Result where
   | reverted (bytes : List Nat)
   deriving Repr
 
-private def evalStmts (frame : Frame) : List Stmt → Except Error Result
-  | [] => pure (.normal frame.externals frame.memory)
+private def evalStmts [Monad m] (host : Host m) : List Stmt → EvalM m Result
+  | [] => do
+      let frame ← get
+      pure (.normal frame.externals frame.memory)
   | .declare name value :: rest => do
-      if (frame.locals.lookup name).isSome then
+      if ((← get).locals.lookup name).isSome then
         throw (.duplicateLocal name)
-      let word ← value.eval frame
-      evalStmts { frame with locals := (name, word) :: frame.locals } rest
+      let word ← value.eval host
+      modify fun frame => { frame with locals := (name, word) :: frame.locals }
+      evalStmts host rest
   | .assign target value :: rest => do
-      let word ← value.eval frame
-      evalStmts (← frame.assign target word) rest
+      let word ← value.eval host
+      set (← fromExcept ((← get).assign target word))
+      evalStmts host rest
   | .mstore offset value :: rest => do
-      let word ← value.eval frame
-      let offset ← offset.eval frame
-      let memory ← frame.memory.writeWord offset word
-      evalStmts { frame with memory } rest
+      let word ← value.eval host
+      let offset ← offset.eval host
+      let frame ← get
+      let memory ← fromExcept (frame.memory.writeWord offset word)
+      set { frame with memory }
+      evalStmts host rest
   | .revert offset size :: _ => do
-      let size ← size.eval frame
-      let offset ← offset.eval frame
+      let size ← size.eval host
+      let offset ← offset.eval host
       if size == 0 then pure (.reverted [])
       else if offset + size > scratchSize then throw (.memoryBounds offset size)
-      else pure (.reverted (paddedPrefix size (frame.memory.scratch.drop offset)))
+      else pure (.reverted (paddedPrefix size ((← get).memory.scratch.drop offset)))
 
-/-- Run a block with its own local scope and the Solidity frame's memory. -/
+def runWith [Monad m] (host : Host m) (stmts : List Stmt) (externals : Array Word)
+    (memory : Memory := {}) : m (Except Error Result) := do
+  let result ← ((evalStmts host stmts).run { externals, memory }).run
+  pure (result.map Prod.fst)
+
+/-- Run a block without an external execution environment. -/
 def run (stmts : List Stmt) (externals : Array Word) (memory : Memory := {}) :
-    Except Error Result :=
-  evalStmts { externals, memory } stmts
+    Except Error Result := do
+  runWith (m := Except Error)
+    { gas := .error .unavailableHost, staticcall := fun _ => .error .unavailableHost }
+    stmts externals memory >>= id
 
 end SolidCore.Solidity.InlineYul

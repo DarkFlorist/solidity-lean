@@ -9923,6 +9923,47 @@ def internalCallFinish (fn : InternalFunction) (targets : List String)
   | Result.continued r =>
       pure (Result.reverted r RevertData.typeMismatch)
 
+private def inlineYulHost (context : Context) : InlineYul.Host (StateT Runtime SolI) :=
+  { gas := fun runtime => do
+      let gas ← emitGasleft
+      pure (gas, runtime)
+    staticcall := fun request runtime => do
+      let target := request.target % (2 ^ 160)
+      let (call, state) ← emitLowLevelCall context runtime.state
+        .staticcall target request.input 0 (some request.gas)
+      let updated := { runtime with state }
+      pure ({ success := call.success, output := call.output },
+        updated.recordExternalInteraction (.lowLevelCall call)) }
+
+private def evalInlineYul (context : Context) (runtime : Runtime)
+    (assembly : InlineYul.Block) : SolI Result := do
+  let inputs : Except RevertData (List Word) := assembly.externals.mapM fun name => do
+    let value ← match runtime.lookupLocal? name with
+      | some value => value.forceAbiLazy
+      | none => .error .typeMismatch
+    value.expectWord
+  match inputs with
+  | .error error => pure (.reverted runtime error)
+  | .ok inputs =>
+      let memory : InlineYul.Memory :=
+        { scratch := runtime.scratch
+          freePointer := runtime.nextMemoryByte
+          temporary := runtime.yulTemporaryMemory }
+      let (outcome, updated) ← (InlineYul.runWith (inlineYulHost context)
+        assembly.body inputs.toArray memory).run runtime
+      match outcome with
+      | .error _ => pure (.reverted updated .typeMismatch)
+      | .ok (.reverted bytes) => pure (.reverted updated (RevertData.fromRawBytes bytes))
+      | .ok (.normal outputs memory) =>
+          let writes := (assembly.externals.zip outputs.toList).zipIdx.filter
+            (fun (_, index) => assembly.writesExternal index)
+          let result := writes.foldlM (fun current ((name, word), _) =>
+            current.assignLocalRaw? name (.word word))
+            { updated with scratch := memory.scratch, yulTemporaryMemory := memory.temporary }
+          match result with
+          | some finalRuntime => pure (.normal finalRuntime)
+          | none => pure (.reverted updated .typeMismatch)
+
 mutual
 
 def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
@@ -9932,32 +9973,7 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
   | fuel + 1 => fun stmt =>
       match stmt with
       | Stmt.skip => pure (Result.normal runtime)
-      | Stmt.inlineYul assembly => do
-          let result : Except RevertData Runtime := do
-            let inputs ← assembly.externals.mapM fun name => do
-              let value ← match runtime.lookupLocal? name with
-                | some value => value.forceAbiLazy
-                | none => .error .typeMismatch
-              value.expectWord
-            let memory : InlineYul.Memory :=
-              { scratch := runtime.scratch
-                freePointer := runtime.nextMemoryByte
-                temporary := runtime.yulTemporaryMemory }
-            let outcome ← (InlineYul.run assembly.body inputs.toArray memory).mapError
-              (fun _ => RevertData.typeMismatch)
-            match outcome with
-            | .reverted bytes => .error (RevertData.fromRawBytes bytes)
-            | .normal outputs memory =>
-                let writes := (assembly.externals.zip outputs.toList).zipIdx.filter
-                  (fun (_, index) => assembly.writesExternal index)
-                writes.foldlM (fun current ((name, word), _) =>
-                  match current.assignLocalRaw? name (.word word) with
-                  | some updated => .ok updated
-                  | none => .error .typeMismatch)
-                  { runtime with scratch := memory.scratch, yulTemporaryMemory := memory.temporary }
-          match result with
-          | .ok updated => pure (.normal updated)
-          | .error error => pure (.reverted runtime error)
+      | Stmt.inlineYul assembly => evalInlineYul context runtime assembly
       | Stmt.block body => do
           let result ← Stmt.evalList fuel table context runtime.pushScope body
           pure (result.mapRuntime Runtime.popScope)

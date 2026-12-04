@@ -205,3 +205,27 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn('.declare "ptr" (.mload (.literal 64))', lean)
         self.assertIn('.mstore (.binary .add (.read (.local "ptr")) (.literal 32))', lean)
         self.assertIn('.mload (.binary .add (.read (.local "ptr")) (.literal 33))', lean)
+
+    def test_imports_native_staticcall_and_gas(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract CallFixture {
+                function callIdentity(uint256 input) external view returns (bool success, uint256 output) {
+                    assembly ("memory-safe") {
+                        mstore(0, input)
+                        success := staticcall(gas(), 4, 0, 32, 32, 32)
+                        output := mload(32)
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Call.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Call.sol", "CallFixture")
+        lean = importer.render_module(ast, "Call.sol", "CallFixture", "DirectImport", True)
+        self.assertIn(
+            '.assign (.external 1) (.staticcall .gas (.literal 4) (.literal 0) '
+            '(.literal 32) (.literal 32) (.literal 32))', lean,
+        )

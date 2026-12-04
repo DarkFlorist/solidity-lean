@@ -67,3 +67,29 @@ private def temporaryBlock : Block :=
     { freePointer := 0xc0 } with
   | .error (.memoryBounds 0x80 32) => true
   | _ => false
+
+private def bufferedCall : List Stmt :=
+  [.mstore (.literal 0) (.literal 0x1234),
+   .mstore (.literal 0x80) (.literal 0x42),
+   .assign (.external 0)
+     (.staticcall .gas (.literal 5) (.literal 0x80) (.literal 32) (.literal 0) (.literal 32))]
+
+private def testHost : Host (StateM (List StaticRequest)) :=
+  { gas := pure 123
+    staticcall := fun request => do
+      modify (request :: ·)
+      pure { success := false, output := [0xab] } }
+
+#guard match (runWith testHost bufferedCall #[1]).run [] with
+  | (.ok (.normal bindings memory), [request]) =>
+      bindings == #[0] && request.gas == 123 && request.target == 5 &&
+      request.input == List.replicate 31 0 ++ [0x42] &&
+      memory.scratch == [0xab] ++ List.replicate 29 0 ++ [0x12, 0x34]
+  | _ => false
+
+#guard match (runWith testHost
+    [.assign (.external 0)
+      (.staticcall .gas (.literal 5) (.literal 0) (.literal 0) (.literal 64) (.literal 32))]
+    #[0]).run [] with
+  | (.error (.memoryBounds 64 32), []) => true
+  | _ => false
