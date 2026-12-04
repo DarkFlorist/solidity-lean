@@ -78,7 +78,9 @@ private def testHost : Host (StateM (List CallRequest)) :=
   { gas := pure 123
     call := fun request => do
       modify (request :: ·)
-      pure { success := false, output := [0xab] } }
+      pure { success := false, output := [0xab] }
+    code := fun _ => pure []
+    create := fun _ => pure { address := 0, returndata := [] } }
 
 #guard match (runWith testHost bufferedCall #[1]).run [] with
   | (.ok (.normal bindings memory), [request]) =>

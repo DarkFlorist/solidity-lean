@@ -1669,7 +1669,7 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
             return f"(.{op} {expr(arguments[0])})"
         if name in {"gas", "returndatasize"} and not arguments:
             return f".{name}"
-        if (name, len(arguments)) in {("staticcall", 6), ("call", 7)}:
+        if (name, len(arguments)) in {("staticcall", 6), ("call", 7), ("create", 3), ("create2", 4)}:
             return f"(.{name} " + " ".join(map(expr, arguments)) + ")"
         if name == "mload" and len(arguments) == 1:
             return f"(.mload {expr(arguments[0])})"
@@ -1706,6 +1706,9 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
                     reject("expected a statement-level builtin call")
                 builtin = call["functionName"]["name"]
                 arguments = call["arguments"]
+                if (builtin, len(arguments)) == ("extcodecopy", 4):
+                    body.append(".extcodecopy " + " ".join(map(expr, arguments)))
+                    continue
                 if builtin in {"returndatacopy", "mcopy"} and len(arguments) == 3:
                     constructor = "returndataCopy" if builtin == "returndatacopy" else builtin
                     body.append(f".{constructor} " + " ".join(map(expr, arguments)))

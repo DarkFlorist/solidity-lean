@@ -9956,7 +9956,17 @@ private def inlineYulHost (context : Context) : InlineYul.Host (StateT Runtime S
               selfDispatchCall context runtime.state .call target request.input value gas
       let updated := { runtime with state }
       pure ({ success := call.success, output := call.output },
-        updated.recordExternalInteraction (.lowLevelCall call)) }
+        updated.recordExternalInteraction (.lowLevelCall call))
+    code := fun address runtime =>
+      pure (runtime.state.envAccountCode context (address % (2 ^ 160)), runtime)
+    create := fun request runtime => do
+      let (created, state) ← emitContractCreation context runtime.state
+        "#yul.create" request.initCode request.value request.salt?
+      let updated := { runtime with state }
+      let response : InlineYul.CreateResponse :=
+        { address := if created.success then created.address % (2 ^ 160) else 0
+          returndata := if created.success then [] else created.output }
+      pure (response, updated.recordExternalInteraction (.contractCreation created)) }
 
 private def inlineYulBinding (runtime : Runtime) (name : String) :
     Except RevertData (Word × Option (Nat × Nat × List Byte)) := do

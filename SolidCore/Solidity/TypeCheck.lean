@@ -11348,7 +11348,8 @@ def checkStmt (env : CheckEnv) :
           | some .bool => assembly.writesCanonicalBool index
           | some .bytes =>
               env.lookupLocalDataLocation? name == some .memory && !assembly.writesExternal index
-          | some (.bytesN 32) | some (.fixedBytes 32) | some (.address _) =>
+          | some (.address _) => assembly.writesCanonicalAddress index
+          | some (.bytesN 32) | some (.fixedBytes 32) =>
               !assembly.writesExternal index
           | some (.user path) =>
               (env.types.lookupContract? path).isSome && !assembly.writesExternal index

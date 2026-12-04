@@ -305,3 +305,27 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn('.mstore8 (.binary .add', lean)
         self.assertIn('.mcopy (.binary .add', lean)
         self.assertIn('.returnBytes (.binary .add', lean)
+
+    def test_imports_code_copy_and_raw_creation(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract Deployer {
+                function clone(address carrier, bytes memory initCode, bytes32 salt)
+                    external returns (address deployed) {
+                    assembly ("memory-safe") {
+                        let ptr := add(initCode, 32)
+                        let size := mload(initCode)
+                        extcodecopy(carrier, ptr, 1, size)
+                        deployed := create2(0, ptr, size, salt)
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Deploy.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Deploy.sol", "Deployer")
+        lean = importer.render_module(ast, "Deploy.sol", "Deployer", "DirectImport", True)
+        self.assertIn('.extcodecopy (.read (.external 0)) (.read (.local "ptr"))', lean)
+        self.assertIn('.create2 (.literal 0) (.read (.local "ptr"))', lean)

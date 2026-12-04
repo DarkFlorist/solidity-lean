@@ -204,3 +204,35 @@ private def checksConstructorReturn : Bool :=
   | _ => false
 
 #guard checksConstructorReturn
+
+private def checksNativeCreation (success : Bool) : Bool :=
+  let context := { Context.empty with accountCodes := [(0x12, [0x10, 0x20, 0x30])] }
+  let initCode := [0x20, 0x30, 0, 0]
+  let address := if success then 0xbeef else 0
+  let output := if success then [] else [0xfa, 0x17]
+  let responder := responderOfResults []
+    [{ contractName := "#yul.create", constructorArgs := initCode,
+       value := 0, salt? := some 42, success, address, output }]
+  let (runtime, data) := (Runtime.ofState State.empty).allocMemory (.bytes [0, 0, 0, 0])
+  let runtime := runtime.declareLocal "data" data
+  let runtime := runtime.declareLocal "deployed" (.word 0)
+  let runtime := runtime.declareLocal "size" (.word 0)
+  let payload := InlineYul.Expr.binary .add (.read (.external 0)) (.literal 32)
+  let assembly : InlineYul.Block :=
+    { externals := ["data", "deployed", "size"]
+      body :=
+        [.extcodecopy (.literal 0x12) payload (.literal 1) (.literal 4),
+         .assign (.external 1) (.create2 (.literal 0) payload (.literal 4) (.literal 42)),
+         .assign (.external 2) .returndatasize] }
+  match SolI.runWith responder (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
+  | .ok (.normal updated) =>
+      match updated.lookupLocal? "deployed", updated.lookupLocal? "size",
+          updated.derefMemoryValue data, updated.state.externalInteractions with
+      | some (.word deployed), some (.word size), .ok (.bytes copied), [.contractCreation result] =>
+          deployed == address && size == output.length && copied == initCode &&
+          result.constructorArgs == initCode && result.salt? == some 42
+      | _, _, _, _ => false
+  | _ => false
+
+#guard checksNativeCreation true
+#guard checksNativeCreation false

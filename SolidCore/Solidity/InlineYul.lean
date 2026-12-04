@@ -43,6 +43,8 @@ inductive Expr where
   | staticcall (gas target inputOffset inputSize outputOffset outputSize : Expr)
   | call (gas target value inputOffset inputSize outputOffset outputSize : Expr)
   | returndatasize
+  | create (value offset size : Expr)
+  | create2 (value offset size salt : Expr)
   deriving Repr
 
 inductive Stmt where
@@ -51,6 +53,7 @@ inductive Stmt where
   | mstore (offset value : Expr)
   | mstore8 (offset value : Expr)
   | mcopy (target offset size : Expr)
+  | extcodecopy (account target offset size : Expr)
   | returnBytes (offset size : Expr)
   | revert (offset size : Expr)
   | returndataCopy (target offset size : Expr)
@@ -176,9 +179,20 @@ structure CallResponse where
   success : Bool
   output : List Nat
 
+structure CreateRequest where
+  value : Word
+  initCode : List Nat
+  salt? : Option Word
+
+structure CreateResponse where
+  address : Word
+  returndata : List Nat
+
 structure Host (m : Type → Type) where
   gas : m Word
   call : CallRequest → m CallResponse
+  code : Word → m (List Nat)
+  create : CreateRequest → m CreateResponse
 
 private abbrev EvalM (m : Type → Type) := StateT Frame (ExceptT Error m)
 
@@ -194,16 +208,17 @@ private def hostAction [Monad m] (action : m α) : EvalM m α :=
 
 /-- The modeled buffers consist of reserved memory and the initialized
 temporary extent. Gaps within either extent are zero-filled. -/
+private def Memory.bufferAvailable (memory : Memory) (offset size : Word) : Bool :=
+  let finish := memory.temporary.foldl (fun hi (address, _) => max hi (address + 1)) 0
+  size == 0 || offset + size ≤ 0x80 ||
+    (max 0x80 memory.freePointer ≤ offset &&
+      offset + size ≤ finish && size ≤ memory.temporary.length) ||
+    memory.allocated.any (inAllocation offset size)
+
 private def Memory.bufferSlice (memory : Memory) (offset size : Word) :
     Except Error (List Nat) :=
-  let finish := memory.temporary.foldl (fun hi (address, _) => max hi (address + 1)) 0
-  if size == 0 || offset + size ≤ 0x80 ||
-      (offset + size ≤ finish && size ≤ memory.temporary.length) then
-    memory.readBytes offset size
-  else
-    match memory.readAllocated? offset size with
-    | some bytes => pure bytes
-    | none => throw (.memoryBounds offset size)
+  if memory.bufferAvailable offset size then memory.readBytes offset size
+  else throw (.memoryBounds offset size)
 
 private def evalCall [Monad m] (host : Host m) (gas target : Word)
     (value? : Option Word) (inOffset inSize outOffset outSize : Word) : EvalM m Word := do
@@ -215,6 +230,14 @@ private def evalCall [Monad m] (host : Host m) (gas target : Word)
   let memory ← fromExcept (frame.memory.writeBytes outOffset (response.output.take outSize))
   set { frame with memory, returndata := response.output }
   pure (if response.success then 1 else 0)
+
+private def evalCreate [Monad m] (host : Host m) (value offset size : Word)
+    (salt? : Option Word) : EvalM m Word := do
+  let frame ← get
+  let initCode ← fromExcept (frame.memory.bufferSlice offset size)
+  let response ← hostAction (host.create { value, initCode, salt? })
+  set { frame with returndata := response.returndata }
+  pure response.address
 
 private def Expr.eval [Monad m] (host : Host m) : Expr → EvalM m Word
   | .literal value => pure (norm value)
@@ -253,6 +276,17 @@ private def Expr.eval [Monad m] (host : Host m) : Expr → EvalM m Word
       let gas ← gasExpr.eval host
       evalCall host gas target (some value) inOffset inSize outOffset outSize
   | .returndatasize => return (← get).returndata.length
+  | .create value offset size => do
+      let size ← size.eval host
+      let offset ← offset.eval host
+      let value ← value.eval host
+      evalCreate host value offset size none
+  | .create2 value offset size salt => do
+      let salt ← salt.eval host
+      let size ← size.eval host
+      let offset ← offset.eval host
+      let value ← value.eval host
+      evalCreate host value offset size (some salt)
 
 private def Ref.check (externals : Nat) (locals : List String) : Ref → Except Error Unit
   | .local name =>
@@ -286,6 +320,15 @@ private def Expr.check (externals : Nat) (locals : List String) : Expr → Excep
       inSize.check externals locals
       outOffset.check externals locals
       outSize.check externals locals
+  | .create value offset size => do
+      value.check externals locals
+      offset.check externals locals
+      size.check externals locals
+  | .create2 value offset size salt => do
+      value.check externals locals
+      offset.check externals locals
+      size.check externals locals
+      salt.check externals locals
 
 mutual
 
@@ -324,6 +367,12 @@ private def checkStmts (externals : Nat) :
           offset.check externals locals
           size.check externals locals
           checkStmts externals fuel locals rest
+      | .extcodecopy account target offset size =>
+          account.check externals locals
+          target.check externals locals
+          offset.check externals locals
+          size.check externals locals
+          checkStmts externals fuel locals rest
       | .ifThen condition body =>
           condition.check externals locals
           checkStmts externals fuel locals body
@@ -350,13 +399,22 @@ private def Expr.canonicalBool : Expr → Bool
   | .binary .or left right | .binary .and left right => left.canonicalBool && right.canonicalBool
   | _ => false
 
-def Block.writesCanonicalBool (assembly : Block) (index : Nat) : Bool :=
+private def Block.writesOnly (assembly : Block) (index : Nat) (allowed : Expr → Bool) : Bool :=
   (allStmts (stmtCount assembly.body) assembly.body).all fun
-    | .assign (.external target) value => target != index || value.canonicalBool
+    | .assign (.external target) value => target != index || allowed value
     | _ => true
 
+def Block.writesCanonicalBool (assembly : Block) (index : Nat) : Bool :=
+  assembly.writesOnly index Expr.canonicalBool
+
+def Block.writesCanonicalAddress (assembly : Block) (index : Nat) : Bool :=
+  assembly.writesOnly index fun
+    | .literal value => value < 2 ^ 160
+    | .create .. | .create2 .. => true
+    | _ => false
+
 private def Expr.hostEffect : Expr → Nat
-  | .call .. => 2
+  | .call .. | .create .. | .create2 .. => 2
   | .gas | .staticcall .. => 1
   | .bitNot value | .isZero value | .mload value => value.hostEffect
   | .binary _ left right => max left.hostEffect right.hostEffect
@@ -369,7 +427,10 @@ def Block.hostEffect (assembly : Block) : Nat :=
       | .declare _ value | .assign _ value | .ifThen value _ => value.hostEffect
       | .mstore offset value | .mstore8 offset value | .returnBytes offset value | .revert offset value =>
           max offset.hostEffect value.hostEffect
-      | .returndataCopy target offset size | .mcopy target offset size => max target.hostEffect (max offset.hostEffect size.hostEffect))) 0
+      | .returndataCopy target offset size | .mcopy target offset size =>
+          max target.hostEffect (max offset.hostEffect size.hostEffect)
+      | .extcodecopy account target offset size =>
+          max 1 (max account.hostEffect (max target.hostEffect (max offset.hostEffect size.hostEffect))))) 0
 
 def Block.returnsBytes (assembly : Block) : Bool :=
   (allStmts (stmtCount assembly.body) assembly.body).any fun
@@ -425,6 +486,18 @@ private def evalStmts [Monad m] (host : Host m) :
           let bytes ← fromExcept (frame.memory.bufferSlice offset size)
           let memory ← fromExcept (frame.memory.writeBytes target bytes)
           set { frame with memory }
+      | .extcodecopy account target offset size =>
+          let size ← size.eval host
+          let offset ← offset.eval host
+          let target ← target.eval host
+          let account ← account.eval host
+          let frame ← get
+          if !frame.memory.bufferAvailable target size || !frame.memory.writable target size then
+            throw (.memoryBounds target size)
+          let code ← hostAction (host.code account)
+          let memory ← fromExcept (frame.memory.writeBytes target
+            (paddedPrefix size (code.drop offset)))
+          set { frame with memory }
       | .revert offset size =>
           let size ← size.eval host
           let offset ← offset.eval host
@@ -464,7 +537,10 @@ def runWith [Monad m] (host : Host m) (stmts : List Stmt) (externals : Array Wor
 def run (stmts : List Stmt) (externals : Array Word) (memory : Memory := {}) :
     Except Error Result := do
   runWith (m := Except Error)
-    { gas := .error .unavailableHost, call := fun _ => .error .unavailableHost }
+    { gas := .error .unavailableHost
+      call := fun _ => .error .unavailableHost
+      code := fun _ => .error .unavailableHost
+      create := fun _ => .error .unavailableHost }
     stmts externals memory >>= id
 
 end SolidCore.Solidity.InlineYul
