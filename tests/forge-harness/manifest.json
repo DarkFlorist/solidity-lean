@@ -1708,6 +1708,16 @@
       "expect": "true"
      },
      {
+      "label": "convertsConcreteCallResultToDeclaredInterface",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"checkImplicitContractResult\" SolidCore.Solidity.Source.State.empty [] 5",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "readsExternalStructFieldWithoutBreakingShortCircuit",
+      "expr": "(do\n  let unit := SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit\n  let disabled \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 unit \"ExtcallBinaryHarnessTarget\" \"checkCallResultField\" SolidCore.Solidity.Source.State.empty [.word 0] 0\n  let enabled \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 unit \"ExtcallBinaryHarnessTarget\" \"checkCallResultField\" SolidCore.Solidity.Source.State.empty [.word 1] 34\n  Except.ok (disabled && enabled))",
+      "expect": "Except.ok true"
+     },
+     {
       "label": "tupleAssignmentEvaluatesNestedArgumentsInOrder",
       "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"tupleAssignNestedArguments\") SolidCore.Solidity.Source.State.empty [] with | .ok (.returned _ [.word 1, .word 34]) => true | _ => false)",
       "expect": "true"

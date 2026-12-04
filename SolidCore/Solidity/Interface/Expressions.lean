@@ -8609,7 +8609,15 @@ def Stmt.anfNormalizeSelf?
       if pre.isEmpty then none else done pre (Stmt.expr e')
   | Stmt.varDecl bindings (some e) =>
       let (_, pre, e') := hoist e
-      if pre.isEmpty then none else done pre (Stmt.varDecl bindings (some e'))
+      if pre.isEmpty then none else
+        let init :=
+          match bindings, Expr.abiTyWithEnv? (anfPreludeTypeEnv env pre) e' with
+          | [{ ty := some target@(Ty.user _), .. }], some source@(Ty.user _) =>
+              -- The checked source permits a contract-to-base conversion. Make
+              -- that conversion explicit after separating the call result.
+              if source == target then e' else Expr.call (.typeName target) [.positional e']
+          | _, _ => e'
+        done pre (Stmt.varDecl bindings (some init))
   | Stmt.ifElse c t e =>
       let (_, pre, c') := hoist c
       if pre.isEmpty then none else done pre (Stmt.ifElse c' t e)

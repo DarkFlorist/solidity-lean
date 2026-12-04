@@ -931,6 +931,11 @@ def StructEnv.extendDecl (env : StructEnv) (decl : StructDecl) :
 def StructDecl.stampScope (scope : Name) (decl : StructDecl) : StructDecl :=
   { decl with declScope? := some scope }
 
+def StructDecl.canonicalPath (decl : StructDecl) : Path :=
+  match decl.declScope? with
+  | some scope => qualifiedPath scope decl.name
+  | none => pathOfName decl.name
+
 def StructEnv.extendQualifiedDecl (env : StructEnv)
     (scope : Name) (decl : StructDecl) : StructEnv :=
   (qualifiedPath scope decl.name, StructDecl.stampScope scope decl) :: env
@@ -1674,7 +1679,7 @@ def StructDecl.field? (decl : StructDecl) (target : Name) :
   decl.fields.find? (fun field => field.name == target)
 
 def Ty.structDecl? (env : StructEnv) : Ty -> Option StructDecl
-  | Ty.user path => StructEnv.lookup? env path
+  | Ty.user path | Ty.struct path _ => StructEnv.lookup? env path
   | _ => none
 
 mutual
@@ -1691,7 +1696,7 @@ def Ty.resolveStructsFuel : Nat -> StructEnv -> Ty -> Ty
       | Ty.user path =>
           match StructEnv.lookup? env path with
           | some decl =>
-              Ty.struct path (decl.fields.map (fun field => resolve field.ty))
+              Ty.struct (StructDecl.canonicalPath decl) (decl.fields.map (fun field => resolve field.ty))
           | none => Ty.user path
       | Ty.functionWithLocations params paramLocations returns returnLocations
           mutability visibility =>
@@ -4519,11 +4524,6 @@ def externalFunctionSignatureWithLocations? (name : Name) (argTys : List Ty)
 
 def Path.canonicalString (path : Path) : String :=
   joinStringsWith "." path.segments
-
-def StructDecl.canonicalPath (decl : StructDecl) : Path :=
-  match decl.declScope? with
-  | some scope => qualifiedPath scope decl.name
-  | none => pathOfName decl.name
 
 /-- Canonicalize a struct's WRITTEN path (`S` inside `Lib`, or `Lib.S`)
     through the same `StructEnv` that resolved it; falls back to the written

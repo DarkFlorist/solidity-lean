@@ -53,6 +53,15 @@ contract ExtcallBinaryForgeTest {
         require(a == 3 && b == 6, "tuple assign");
     }
 
+    function testImplicitContractResultConversion() public view {
+        require(target.checkImplicitContractResult() == 5, "contract result conversion");
+    }
+
+    function testCallResultFieldInShortCircuitCondition() public {
+        require(target.checkCallResultField(false) == 0, "disabled operand ran");
+        require(target.checkCallResultField(true) == 34, "result field or call order");
+    }
+
     function testTupleAssignNestedArguments() public {
         (bool first, uint256 second) = target.tupleAssignNestedArguments();
         require(first && second == 34, "tuple assign argument order");

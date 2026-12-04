@@ -20,7 +20,11 @@ pragma solidity ^0.8.35;
 // acceptance (lowering) is pinned by importedContractAccepted; the Forge test
 // exercises real solc/EVM execution against the deployed contract. The contract
 // is self-contained so no user-typed state var blocks import.
-contract ExtcallBinaryHarnessTarget {
+interface ILimitReader {
+    function limit() external pure returns (uint256);
+}
+
+contract ExtcallBinaryHarnessTarget is ILimitReader {
     struct ReadContext {
         ExtcallBinaryHarnessTarget reader;
         uint256 value;
@@ -36,6 +40,15 @@ contract ExtcallBinaryHarnessTarget {
 
     function limit() public pure returns (uint256) {
         return 5;
+    }
+
+    function concreteReader() external view returns (ExtcallBinaryHarnessTarget) {
+        return this;
+    }
+
+    function checkImplicitContractResult() external view returns (uint256) {
+        ILimitReader reader = this.concreteReader();
+        return reader.limit();
     }
 
     function ok() public pure returns (bool) {
@@ -111,6 +124,21 @@ contract ExtcallBinaryHarnessTarget {
 
     function tupleAssign() external view returns (uint256 a, uint256 b) {
         (a, b) = this.tupleValues(tupleInputs());
+    }
+
+    enum Status { None, Ready }
+    struct Reading { Status status; uint256 amount; }
+
+    function readStatus(uint256 amount, uint256 minimum) external pure returns (Reading memory) {
+        return Reading(amount >= minimum ? Status.Ready : Status.None, amount);
+    }
+
+    function checkCallResultField(bool enabled) external returns (uint256) {
+        order = 0;
+        if (enabled && this.readStatus(this.appendDigit(3), this.appendDigit(4)).status == Status.Ready) {
+            return 999;
+        }
+        return order;
     }
 
     function tuplePair(uint48 first, uint256 second) external pure returns (bool, uint256) {
