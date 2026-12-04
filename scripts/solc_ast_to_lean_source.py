@@ -39,6 +39,7 @@ FUNCTION_PARAM_COUNT_BY_ID: dict[int, int] = {}
 # non-null `function` field = solc's resolved operator function) can be lowered
 # to an ordinary internal call of that operator function.
 FUNCTION_NAME_BY_ID: dict[int, str] = {}
+YUL_WORD_BINDINGS_BY_ID: dict[int, str] = {}
 
 
 SUPPORTED_NODE_TYPES: set[str] = {'Assignment', 'ArrayTypeName', 'BinaryOperation', 'Block', 'Break', 'Conditional', 'Continue', 'ContractDefinition', 'DoWhileStatement', 'ElementaryTypeName', 'ElementaryTypeNameExpression', 'EmitStatement', 'EnumDefinition', 'EnumValue', 'ErrorDefinition', 'EventDefinition', 'ExpressionStatement', 'ForStatement', 'FunctionCall', 'FunctionCallOptions', 'FunctionDefinition', 'FunctionTypeName', 'Identifier', 'IdentifierPath', 'IfStatement', 'IndexAccess', 'IndexRangeAccess', 'InheritanceSpecifier', 'Literal', 'Mapping', 'MemberAccess', 'ModifierDefinition', 'ModifierInvocation', 'NewExpression', 'OverrideSpecifier', 'ParameterList', 'PlaceholderStatement', 'PragmaDirective', 'Return', 'RevertStatement', 'SourceUnit', 'StructDefinition', 'TupleExpression', 'TryCatchClause', 'TryStatement', 'UncheckedBlock', 'UnaryOperation', 'UserDefinedTypeName', 'UserDefinedValueTypeDefinition', 'UsingForDirective', 'VariableDeclaration', 'VariableDeclarationStatement', 'WhileStatement'}
@@ -433,7 +434,18 @@ def frontend_coverage(ast: dict[str, Any]) -> dict[str, Any]:
 
 
 def guard_no_unsupported_nodes(ast: dict[str, Any]) -> None:
-    coverage = frontend_coverage(ast)
+    def solidity_only(value: Any) -> Any:
+        if isinstance(value, dict):
+            if value.get("nodeType") == "InlineAssembly":
+                # Validate the Yul subtree with its own schema.
+                inline_yul_from_node(value)
+                return {"nodeType": "Block", "statements": []}
+            return {key: solidity_only(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [solidity_only(child) for child in value]
+        return value
+
+    coverage = frontend_coverage(solidity_only(ast))
     excluded = coverage["excluded"]
     details = []
     for node_type in sorted(excluded):
@@ -1566,8 +1578,101 @@ def expr_from_node(node: dict[str, Any]) -> str:
     fail(f"unsupported expression node {node_type!r}")
 
 
+def inline_yul_from_node(node: dict[str, Any]) -> str:
+    location = node.get("src", "unknown location")
+
+    def reject(message: str) -> None:
+        fail(f"inline Yul {location}: {message}")
+
+    block = node.get("AST", {})
+    if block.get("nodeType") != "YulBlock" or set(node.get("flags", [])) - {"memory-safe"}:
+        reject("unsupported assembly block")
+
+    external_references = node.get("externalReferences", [])
+    externals = {key: index for index, key in enumerate(sorted(
+        {reference["declaration"] for reference in external_references}
+    ))}
+    references: dict[str, tuple[int, str]] = {}
+    for reference in external_references:
+        declaration = reference["declaration"]
+        name = YUL_WORD_BINDINGS_BY_ID.get(declaration)
+        if (name is None or reference["valueSize"] != 1 or reference["isSlot"]
+                or reference["isOffset"] or reference.get("suffix")):
+            reject("expected a direct Solidity uint256 local reference")
+        index = externals[declaration]
+        source_span = reference["src"]
+        if source_span in references:
+            reject("duplicate Solidity reference")
+        references[source_span] = (index, name)
+
+    locals_: set[str] = set()
+    seen_references: set[str] = set()
+
+    def ref(identifier: dict[str, Any]) -> str:
+        name = identifier["name"]
+        source_span = identifier["src"]
+        if identifier["nodeType"] != "YulIdentifier":
+            reject("expected an identifier")
+        if source_span in references:
+            index, expected = references[source_span]
+            if name != expected:
+                reject("Solidity reference does not match its declaration")
+            seen_references.add(source_span)
+            return f"(.external {index})"
+        if name not in locals_:
+            reject(f"unknown Yul local {name!r}")
+        return f"(.local {lean_string(name)})"
+
+    def expr(term: dict[str, Any]) -> str:
+        kind = term["nodeType"]
+        if kind == "YulIdentifier":
+            return f"(.read {ref(term)})"
+        if kind == "YulLiteral" and term["kind"] == "number":
+            text = term["value"]
+            value = int(text, 16 if text.startswith("0x") else 10)
+            if not 0 <= value < 2**256:
+                reject("literal is outside uint256")
+            return f"(.literal {value})"
+        if kind != "YulFunctionCall":
+            reject(f"unsupported expression {kind}")
+        name = term["functionName"]["name"]
+        arguments = term["arguments"]
+        if name == "not" and len(arguments) == 1:
+            return f"(.bitNot {expr(arguments[0])})"
+        if name == "mulmod" and len(arguments) == 3:
+            return "(.mulmod " + " ".join(map(expr, arguments)) + ")"
+        if name in {"add", "sub", "mul", "div", "lt", "gt"} and len(arguments) == 2:
+            return f"(.binary .{name} " + " ".join(map(expr, arguments)) + ")"
+        reject(f"unsupported word operation {name!r}")
+
+    body = []
+    for statement in block["statements"]:
+        kind = statement["nodeType"]
+        if kind == "YulVariableDeclaration" and len(statement["variables"]) == 1:
+            variable = statement["variables"][0]
+            name = variable["name"]
+            if variable["nodeType"] != "YulTypedName" or variable.get("type") or name in locals_:
+                reject(f"invalid Yul local declaration {name!r}")
+            value = statement.get("value")
+            rhs = expr(value) if value is not None else "(.literal 0)"
+            body.append(f".declare {lean_string(name)} {rhs}")
+            locals_.add(name)
+        elif kind == "YulAssignment" and len(statement["variableNames"]) == 1:
+            rhs = expr(statement["value"])
+            body.append(f".assign {ref(statement['variableNames'][0])} {rhs}")
+        else:
+            reject(f"unsupported statement {kind}")
+
+    if seen_references != references.keys():
+        reject("unused Solidity reference metadata")
+    bindings = lean_list([lean_string(YUL_WORD_BINDINGS_BY_ID[key]) for key in externals])
+    return f"Stmt.inlineYul {{ externals := {bindings}, body := {lean_list(body)} }}"
+
+
 def stmt_from_node(node: dict[str, Any]) -> str:
     node_type = node.get("nodeType")
+    if node_type == "InlineAssembly":
+        return inline_yul_from_node(node)
     if node_type == "Block":
         statements = node.get("statements", [])
         if not isinstance(statements, list):
@@ -2331,8 +2436,16 @@ def source_item_from_node(node: dict[str, Any], contract_def_names: dict[int, st
 def render_module(ast: dict[str, Any], source_name: str, contract_name: str, namespace: str, body_only: bool, *, analyzed_solc_028: bool = False) -> str:
     global FUNCTION_PARAM_COUNT_BY_ID
     global FUNCTION_NAME_BY_ID
+    global YUL_WORD_BINDINGS_BY_ID
     FUNCTION_PARAM_COUNT_BY_ID = collect_function_param_counts(ast)
     FUNCTION_NAME_BY_ID = collect_function_names_by_id(ast)
+    YUL_WORD_BINDINGS_BY_ID = {
+        node["id"]: node["name"]
+        for node in ast_objects(ast)
+        if node.get("nodeType") == "VariableDeclaration"
+        and node.get("typeDescriptions", {}).get("typeString") == "uint256"
+        and not node.get("stateVariable")
+    }
     guard_no_unsupported_nodes(ast)
     contract = find_contract(ast, contract_name)
     contracts = contract_definitions(ast)

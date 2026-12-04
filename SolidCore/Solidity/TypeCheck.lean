@@ -11341,6 +11341,18 @@ def checkStmt (env : CheckEnv) :
       Except.ok { source := stmt }
   | Solidity.Stmt.inlineAssembly _ =>
       Except.error (TypeError.unsupported "inline assembly")
+  | stmt@(Solidity.Stmt.inlineYul assembly) => do
+      for name in assembly.externals do
+        let isWord := match env.lookupVar? name with
+          | some (.uint 256) => true
+          | _ => false
+        require (env.isLocalName name && isWord)
+          (TypeError.unsupported ("inline Yul requires a local uint256 binding: " ++ name))
+      require (assembly.externals.eraseDups.length == assembly.externals.length)
+        (TypeError.unsupported "duplicate inline Yul binding")
+      match Solidity.InlineYul.run assembly.body (Array.replicate assembly.externals.length 0) with
+      | .ok _ => Except.ok { source := stmt }
+      | .error error => Except.error (TypeError.unsupported ("inline Yul: " ++ reprStr error))
   | stmt@Solidity.Stmt.modifierPlaceholder => do
       require env.inModifier TypeError.modifierPlaceholderOutsideModifier
       require (!env.inUnchecked) (TypeError.unsupported
@@ -13643,6 +13655,8 @@ def Stmt.pointerReturnFlowFuel :
   | fuel + 1, env, requirements, placeholder, assigned,
       Solidity.Stmt.unchecked body =>
       Stmt.pointerReturnFlowFuel fuel env requirements placeholder assigned body
+  | _ + 1, _, _, _, assigned, Solidity.Stmt.inlineYul _ =>
+      { normal? := some assigned }
   | _ + 1, _, _, _, _, Solidity.Stmt.inlineAssembly _ =>
       { unsafeReturn := true }
   | fuel + 1, env, requirements, placeholder, assigned,
@@ -14087,6 +14101,8 @@ def Stmt.pointerLocalFlowFuel :
   | fuel + 1, name, assigned,
       Solidity.Stmt.unchecked body =>
       Stmt.pointerLocalFlowFuel fuel name assigned body
+  | _ + 1, _, assigned, Solidity.Stmt.inlineYul _ =>
+      { normal? := some assigned }
   | _ + 1, _, _, Solidity.Stmt.inlineAssembly _ =>
       { unsafeReturn := true }
   | _ + 1, _, assigned, Solidity.Stmt.modifierPlaceholder =>

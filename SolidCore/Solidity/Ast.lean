@@ -6,6 +6,7 @@ units). Elaboration to the executable core and the (Phase 4) observation layer
 live in Interface.lean, which imports this module.
 -/
 import SolidCore.Solidity.Shared.Precompile
+import SolidCore.Solidity.InlineYul
 import SolidCore.Solidity.Shared.Word
 
 namespace SolidCore
@@ -294,6 +295,7 @@ inductive Stmt where
   | continue
   | unchecked : Stmt -> Stmt
   | inlineAssembly : String -> Stmt
+  | inlineYul : InlineYul.Block -> Stmt
   | modifierPlaceholder
   deriving Repr
 

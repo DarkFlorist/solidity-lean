@@ -89,3 +89,27 @@ class DirectImportTests(unittest.TestCase):
         graph = importer.AnalyzedSourceGraph(output)
         with self.assertRaisesRegex(importer.ImportError, "ambiguous declaration 'Token'"):
             graph.for_contract("App.sol", "App")
+
+    def test_imports_yul_word_bindings_without_solidity_rewrites(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract Words {
+                function limbs(uint256 a, uint256 b)
+                    external pure returns (uint256 high, uint256 low) {
+                    assembly ("memory-safe") {
+                        let mm := mulmod(a, b, not(0))
+                        low := mul(a, b)
+                        high := sub(sub(mm, low), lt(mm, low))
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Words.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Words.sol", "Words")
+        lean = importer.render_module(ast, "Words.sol", "Words", "DirectImport", True)
+        self.assertIn('Stmt.inlineYul { externals := ["a", "b", "high", "low"]', lean)
+        self.assertIn('.declare "mm" (.mulmod (.read (.external 0))', lean)
+        self.assertIn('.assign (.external 2) (.binary .sub', lean)

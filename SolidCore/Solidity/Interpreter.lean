@@ -6,6 +6,7 @@ import SolidCore.Solidity.Shared.Log
 import SolidCore.Solidity.Shared.Precompile
 import SolidCore.Solidity.Keccak
 import SolidCore.Solidity.Interaction
+import SolidCore.Solidity.InlineYul
 
 namespace SolidCore
 namespace Solidity
@@ -8837,6 +8838,7 @@ inductive ScratchWrite where
 inductive Stmt where
   | scratchWrite : ScratchWrite -> Nat -> Expr -> Stmt
   | skip : Stmt
+  | inlineYul : InlineYul.Block -> Stmt
   | block : List Stmt -> Stmt
   | varDecl : Ty -> String -> Option Expr -> Stmt
   | memoryVarDecl : Ty -> String -> Option Expr -> Stmt
@@ -9417,6 +9419,7 @@ def Stmt.normalizeStorageValueUses : Stmt -> Stmt
   | Stmt.selfdestruct expr =>
       Stmt.selfdestruct
         (Expr.normalizeStorageValueUses StoragePosition.pointerUse expr)
+  | Stmt.inlineYul assembly => Stmt.inlineYul assembly
   | Stmt.checked stmt => Stmt.checked stmt.normalizeStorageValueUses
   | Stmt.unchecked stmt => Stmt.unchecked stmt.normalizeStorageValueUses
 
@@ -9928,6 +9931,21 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
   | fuel + 1 => fun stmt =>
       match stmt with
       | Stmt.skip => pure (Result.normal runtime)
+      | Stmt.inlineYul assembly => do
+          let result : Except RevertData Runtime := do
+            let inputs ← assembly.externals.mapM fun name =>
+              match runtime.lookupLocal? name with
+              | some value => value.expectWord
+              | none => .error .typeMismatch
+            let outputs ← (InlineYul.run assembly.body inputs.toArray).mapError
+              (fun _ => RevertData.typeMismatch)
+            (assembly.externals.zip outputs.toList).foldlM (fun current (name, word) =>
+              match current.assignLocalRaw? name (.word word) with
+              | some updated => .ok updated
+              | none => .error .typeMismatch) runtime
+          match result with
+          | .ok updated => pure (.normal updated)
+          | .error error => pure (.reverted runtime error)
       | Stmt.block body => do
           let result ← Stmt.evalList fuel table context runtime.pushScope body
           pure (result.mapRuntime Runtime.popScope)

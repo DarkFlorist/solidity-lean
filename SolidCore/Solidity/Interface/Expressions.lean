@@ -2548,6 +2548,7 @@ def Stmt.annotateAbiInSeqFuel :
       | Stmt.continue => (Stmt.continue, env)
       | Stmt.unchecked body => (Stmt.unchecked (annotateStmt body), env)
       | Stmt.inlineAssembly code => (Stmt.inlineAssembly code, env)
+      | Stmt.inlineYul assembly => (Stmt.inlineYul assembly, env)
       | Stmt.modifierPlaceholder => (Stmt.modifierPlaceholder, env)
 
 def Stmt.annotateAbiFuel (fuel : Nat) (env : TypeEnv) (stmt : Stmt) :
@@ -3375,6 +3376,7 @@ def Stmt.resolveInterfaceIdsFuel : Nat -> InterfaceIdEnv -> Stmt -> Stmt
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveInterfaceIdsFuel :
@@ -3661,6 +3663,7 @@ def Stmt.resolveSelectorsFuel :
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveSelectorsFuel :
@@ -3954,6 +3957,7 @@ def Stmt.resolveEventSelectorsFuel :
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveEventSelectorsFuel :
@@ -4138,6 +4142,7 @@ def Stmt.resolveFunctionAddressesFuel :
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveFunctionAddressesFuel :
@@ -4314,6 +4319,7 @@ def Stmt.resolveNamedEventErrorArgsFuel :
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveNamedEventErrorArgsFuel :
@@ -4612,6 +4618,8 @@ def Stmt.renameIdentsFuel : Nat -> NameAliasEnv -> Stmt -> Stmt
   | fuel + 1, env, Stmt.unchecked body =>
       Stmt.unchecked (Stmt.renameIdentsFuel fuel env body)
   | _ + 1, _, Stmt.inlineAssembly code => Stmt.inlineAssembly code
+  | _ + 1, env, Stmt.inlineYul assembly =>
+      Stmt.inlineYul { assembly with externals := assembly.externals.map env.resolve }
   | _ + 1, _, Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 termination_by fuel _ _ => fuel
 
@@ -6512,6 +6520,7 @@ def Stmt.inlineInternalFunctionAliasesFuel
         (Stmt.inlineInternalFunctionAliasesFuel
           functions freeFunctions fuel aliasEnv body)
   | _ + 1, _, Stmt.inlineAssembly code => Stmt.inlineAssembly code
+  | _ + 1, _, Stmt.inlineYul assembly => Stmt.inlineYul assembly
   | _ + 1, _, Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 termination_by fuel _ _ => fuel
 

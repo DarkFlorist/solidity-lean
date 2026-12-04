@@ -3657,6 +3657,7 @@ def Stmt.lowerCore? (internalFuel : Nat) (ctx? : Option StmtLoweringCtx)
       some (.bindRawSlot name layout base)
   | Stmt.empty => some SolidCore.Solidity.Source.Stmt.skip
   | Stmt.inlineAssembly "" => some SolidCore.Solidity.Source.Stmt.skip
+  | Stmt.inlineYul assembly => some (.inlineYul assembly)
   -- Solidity accepts the special base-dispatch namespace as a bare
   -- expression statement (`super;`). Merely evaluating that namespace has
   -- no runtime effect; only a member call such as `super.f()` dispatches.
@@ -11513,6 +11514,7 @@ def Stmt.expandUsingInSeqFuel :
       | Stmt.continue => (Stmt.continue, env)
       | Stmt.unchecked body => (Stmt.unchecked (expandStmt body), env)
       | Stmt.inlineAssembly code => (Stmt.inlineAssembly code, env)
+      | Stmt.inlineYul assembly => (Stmt.inlineYul assembly, env)
       | Stmt.modifierPlaceholder => (Stmt.modifierPlaceholder, env)
 
 def Stmt.expandUsing (contracts : List ContractDecl)
@@ -11805,6 +11807,7 @@ def Stmt.rewriteLibraryInternalCallsFuel (libraryName : Name)
         (Stmt.rewriteLibraryInternalCallsFuel
           libraryName libraryFunctions env fuel body)
   | _ + 1, Stmt.inlineAssembly code => Stmt.inlineAssembly code
+  | _ + 1, Stmt.inlineYul assembly => Stmt.inlineYul assembly
   | _ + 1, Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 termination_by fuel _ => fuel
 
