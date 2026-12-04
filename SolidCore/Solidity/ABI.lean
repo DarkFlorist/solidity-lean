@@ -748,6 +748,32 @@ def decodeFunctionArgs? (function : FunctionDef)
   else
     abiArgOpt (AbiCleanups.lazyParamValues function.paramAbiCleanups values)
 
+private def attachCalldataPointers (argData : Bytes) :
+    Nat → List (Ty × AbiCleanup × Value) → Except RevertData (List Value)
+  | _, [] => pure []
+  | headIndex, (ty, cleanup, value) :: rest => do
+      let headWords ← abiArgOpt (ty.abiHeadWords?)
+      let headOffset := headIndex * wordBytes
+      let value ← match ty with
+        | .tuple _ | .fixedArray .. =>
+            if AbiCleanup.decodeLazy cleanup then do
+              let offset ←
+                if ty.isDynamicAbi then abiArgOpt (readWord? argData headOffset)
+                else pure headOffset
+              pure (Value.abiLazy (.calldataPointer (selectorBytes + offset)) value)
+            else pure value
+        | _ => pure value
+      let rest ← attachCalldataPointers argData (headIndex + headWords) rest
+      pure (value :: rest)
+
+private def decodeCallArgsWithPointers? (function : FunctionDef)
+    (argData : Bytes) : Except RevertData (List Value) := do
+  let values ← decodeFunctionArgs? function argData
+  if function.paramAbiCleanups.length == function.params.length then
+    attachCalldataPointers argData 0
+      ((function.params.map BindingDecl.ty).zip (function.paramAbiCleanups.zip values))
+  else pure values
+
 def decodeFunctionArgsStrict? (function : FunctionDef)
     (argData : Bytes) : Option (List Value) := do
   let values ← decodeArgs? (function.params.map BindingDecl.ty) argData
@@ -984,7 +1010,7 @@ def Contract.callCalldataAtFromWithContext? (fuel : Nat)
       match contract.findFunctionBySelector? selector with
       | some function =>
           match
-            decodeFunctionArgs? function (calldata.drop selectorBytes)
+            decodeCallArgsWithPointers? function (calldata.drop selectorBytes)
           with
           | Except.ok args =>
               let context :=
@@ -1275,7 +1301,7 @@ def Contract.callCalldataAtFromWithContext (fuel : Nat)
       match contract.findFunctionBySelector? selector with
       | some function =>
           match
-            decodeFunctionArgs? function (calldata.drop selectorBytes)
+            decodeCallArgsWithPointers? function (calldata.drop selectorBytes)
           with
           | Except.ok args =>
               let context :=

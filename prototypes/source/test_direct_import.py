@@ -413,6 +413,30 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn(".pop (.read (.external 0))", lean)
         self.assertIn(".assign (.external 1) (.keccak256", lean)
 
+    def test_imports_native_calldata_struct_pointer(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract CalldataFixture {
+                struct Pair { uint256 first; uint256 second; }
+                function digest(uint256 prefix, Pair calldata pair) external pure returns (bytes32 result) {
+                    assembly ("memory-safe") {
+                        pop(prefix)
+                        let ptr := mload(0x40)
+                        calldatacopy(ptr, pair, 64)
+                        result := keccak256(ptr, 64)
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Calldata.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Calldata.sol", "CalldataFixture")
+        lean = importer.render_module(ast, "Calldata.sol", "CalldataFixture", "DirectImport", True)
+        self.assertIn('externals := ["prefix", "pair", "result"], calldataPointers := [1]', lean)
+        self.assertIn('.calldataCopy (.read (.local "ptr")) (.read (.external 1))', lean)
+
     def test_imports_bytes_memory_and_contract_bindings(self):
         source = """
             pragma solidity ^0.8.28;

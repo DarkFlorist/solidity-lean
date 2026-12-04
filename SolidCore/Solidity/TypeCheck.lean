@@ -11345,6 +11345,11 @@ def checkStmt (env : CheckEnv) :
       for (name, index) in assembly.externals.zipIdx do
         let supported :=
           if assembly.storageSlots.contains index then env.isLocalStorageRef name
+          else if assembly.calldataPointers.contains index then
+            env.lookupLocalDataLocation? name == some .calldata && !assembly.writesExternal index &&
+              (match env.lookupVar? name with
+              | some (.user _) | some (.array _ (some _)) => true
+              | _ => false)
           else match env.lookupVar? name with
           | some (.uint 256) => true
           | some (.uint bits) => assembly.writesCanonicalUint index bits
@@ -11362,6 +11367,9 @@ def checkStmt (env : CheckEnv) :
           assembly.storageSlots.eraseDups.length == assembly.storageSlots.length &&
           assembly.storageSlotReads.all assembly.storageSlots.contains)
         (TypeError.unsupported "invalid inline Yul storage bindings")
+      require (assembly.calldataPointers.all (fun index =>
+          index < assembly.externals.length && !assembly.storageSlots.contains index))
+        (TypeError.unsupported "invalid inline Yul calldata bindings")
       require (assembly.externals.eraseDups.length == assembly.externals.length)
         (TypeError.unsupported "duplicate inline Yul binding")
       if assembly.hostEffect == 2 then

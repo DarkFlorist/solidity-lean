@@ -123,6 +123,8 @@ inductive AbiCleanup where
       etc.); only `memory` params carry this wrapper. `AbiCleanup.lazyParamValue`
       falls through to its eager `accepts`-based case for this constructor. -/
   | memoryEager : AbiCleanup -> AbiCleanup
+  /-- Provenance of an aggregate view in the current call frame. -/
+  | calldataPointer : Nat -> AbiCleanup
   deriving Repr
 
 /-- Storage layout of a state variable (or of the slot a storage POINTER is
@@ -422,7 +424,7 @@ def RevertData.fromRawBytes (bytes : List Byte) : RevertData :=
 mutual
 
 def AbiCleanup.accepts : AbiCleanup -> Value -> Bool
-  | AbiCleanup.none, _ => true
+  | AbiCleanup.none, _ | AbiCleanup.calldataPointer _, _ => true
   | AbiCleanup.uint bits, Value.word value =>
       0 < bits && bits <= 256 && SolidCore.Solidity.Shared.norm value < 2 ^ bits
   | AbiCleanup.int bits, Value.int value =>
@@ -10055,6 +10057,10 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
       else
         -- A word-sized result can never equal the unwritten sentinel.
         pure (Shared.wordModulus, none)
+    else if assembly.calldataPointers.contains index then
+      match runtime.lookupLocal? name with
+      | some (.abiLazy (.calldataPointer offset) _) => pure (offset, none)
+      | _ => .error .typeMismatch
     else
       let input ← inlineYulBinding runtime name
       if input.2.isSome && assembly.writesExternal index then

@@ -74,6 +74,7 @@ structure Block where
   externals : List String
   storageSlots : List Nat := []
   storageSlotReads : List Nat := []
+  calldataPointers : List Nat := []
   body : List Stmt
   deriving Repr
 

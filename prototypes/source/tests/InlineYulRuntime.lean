@@ -513,3 +513,26 @@ private def checksNativeSlotBinding (assignSlot : Bool) : Bool :=
           call.target == 4 && call.success
       | _, _ => false
   | _ => false
+
+private def checksAbiCalldataPointer (dynamic : Bool) : Bool := Id.run do
+  let pairTy : Ty := .tuple [.uint256, if dynamic then .bytesCalldata else .uint256]
+  let pair : Value := .tuple [.word 42, if dynamic then .bytes [0xee] else .word 43]
+  let params : List BindingDecl := [{ name := "prefix", ty := .uint256 }, { name := "pair", ty := pairTy }]
+  let some data := ABI.encodeArgs? (params.map BindingDecl.ty) [.word 999, pair]
+    | return false
+  let assembly : InlineYul.Block :=
+    { externals := ["pair", "result"], calldataPointers := [0]
+      body := [.assign (.external 1) (.calldataload (.read (.external 0)))] }
+  let fn : FunctionDef :=
+    { name := "first", selector? := some 0x12345678, params
+      paramAbiCleanups := [.none, .tuple [.none, .none]]
+      returns := [{ name := "result", ty := .uint256 }]
+      body := .inlineYul assembly }
+  let contract : Contract := { functions := [fn] }
+  let calldata := ABI.encodeSelector 0x12345678 ++ data
+  match ABI.Contract.callCalldataAtFromWithContext? 8 contract contract.context State.empty 0 0 0 calldata with
+  | some result => return result.success && result.output == wordToBytesBE 32 42
+  | none => return false
+
+#guard checksAbiCalldataPointer false
+#guard checksAbiCalldataPointer true

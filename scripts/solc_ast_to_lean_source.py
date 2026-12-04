@@ -41,6 +41,7 @@ FUNCTION_PARAM_COUNT_BY_ID: dict[int, int] = {}
 FUNCTION_NAME_BY_ID: dict[int, str] = {}
 YUL_WORD_BINDINGS_BY_ID: dict[int, str] = {}
 YUL_STORAGE_BINDINGS_BY_ID: dict[int, str] = {}
+YUL_CALLDATA_BINDINGS_BY_ID: dict[int, str] = {}
 # Linker names affect references and Lean declaration keys. The compiler AST
 # keeps the original declaration names and IDs.
 CONTRACT_NAMES_BY_ID: dict[int, str] = {}
@@ -1618,6 +1619,7 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
     references: dict[str, tuple[int, str]] = {}
     storage_slots: set[int] = set()
     storage_reads: set[int] = set()
+    calldata_pointers: set[int] = set()
     binding_names: dict[int, str] = {}
     for reference in external_references:
         declaration = reference["declaration"]
@@ -1630,6 +1632,9 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
             storage_slots.add(index)
         elif not reference["isSlot"] and not suffix:
             name = YUL_WORD_BINDINGS_BY_ID.get(declaration)
+            if name is None and declaration in YUL_CALLDATA_BINDINGS_BY_ID:
+                name = YUL_CALLDATA_BINDINGS_BY_ID[declaration]
+                calldata_pointers.add(index)
         else:
             name = None
         if name is None:
@@ -1652,6 +1657,8 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
             index, expected = references[source_span]
             if name != expected:
                 reject("Solidity reference does not match its declaration")
+            if index in calldata_pointers and assignment:
+                reject("cannot assign a calldata aggregate pointer")
             if index in storage_slots and not assignment:
                 storage_reads.add(index)
             seen_references.add(source_span)
@@ -1759,7 +1766,8 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
     bindings = lean_list([lean_string(binding_names[index]) for index in range(len(externals))])
     slots = f", storageSlots := {lean_list(list(map(str, sorted(storage_slots))))}" if storage_slots else ""
     reads = f", storageSlotReads := {lean_list(list(map(str, sorted(storage_reads))))}" if storage_reads else ""
-    return f"Stmt.inlineYul {{ externals := {bindings}{slots}{reads}, body := {lean_list(body)} }}"
+    calldata = f", calldataPointers := {lean_list(list(map(str, sorted(calldata_pointers))))}" if calldata_pointers else ""
+    return f"Stmt.inlineYul {{ externals := {bindings}{slots}{reads}{calldata}, body := {lean_list(body)} }}"
 
 
 def stmt_from_node(node: dict[str, Any]) -> str:
@@ -2531,6 +2539,7 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
     global FUNCTION_NAME_BY_ID
     global YUL_WORD_BINDINGS_BY_ID
     global YUL_STORAGE_BINDINGS_BY_ID
+    global YUL_CALLDATA_BINDINGS_BY_ID
     global CONTRACT_NAMES_BY_ID
     global TYPE_PATHS_BY_ID
     global SOURCE_NAMESPACE_IDS
@@ -2584,6 +2593,19 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
         if node.get("nodeType") == "VariableDeclaration"
         and node.get("storageLocation") == "storage"
         and not node.get("stateVariable")
+    }
+    YUL_CALLDATA_BINDINGS_BY_ID = {
+        node["id"]: node["name"]
+        for node in ast_objects(ast)
+        if node.get("nodeType") == "VariableDeclaration"
+        and node.get("storageLocation") == "calldata"
+        and (
+            node.get("typeDescriptions", {}).get("typeString", "").startswith("struct ")
+            or (
+                node.get("typeName", {}).get("nodeType") == "ArrayTypeName"
+                and node["typeName"].get("length") is not None
+            )
+        )
     }
     guard_no_unsupported_nodes(ast)
     contracts = contract_definitions(ast)
