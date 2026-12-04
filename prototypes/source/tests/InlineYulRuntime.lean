@@ -258,3 +258,32 @@ private def checksNativeContextReads : Bool :=
   | _ => false
 
 #guard checksNativeContextReads
+
+private def checksNativeDelegatecall : Bool :=
+  let calldata := [0x12, 0x34, 0x56]
+  let context := { Context.empty with calldata }
+  let response := [0xde, 0xad]
+  let responder := responderOfResults
+    [{ kind := .delegatecall, target := 0xbeef, calldata, success := false,
+       output := response }] []
+  let runtime := Runtime.ofState State.empty
+  let ptr := InlineYul.Expr.read (.local "ptr")
+  let assembly : InlineYul.Block :=
+    { externals := []
+      body :=
+        [.declare "ptr" (.mload (.literal 0x40)),
+         .calldataCopy ptr (.literal 0) .calldatasize,
+         .declare "success" (.delegatecall .gas (.literal 0xbeef) ptr .calldatasize
+           (.literal 0) (.literal 0)),
+         .ifThen (.isZero (.read (.local "success")))
+           [.returndataCopy ptr (.literal 0) .returndatasize,
+            .revert ptr .returndatasize]] }
+  match SolI.runWith responder (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
+  | .ok (.reverted updated (.raw bytes)) =>
+      match updated.state.externalInteractions with
+      | [.lowLevelCall call] =>
+          call.kind == .delegatecall && call.calldata == calldata && bytes == response
+      | _ => false
+  | _ => false
+
+#guard checksNativeDelegatecall

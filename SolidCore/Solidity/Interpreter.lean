@@ -9948,10 +9948,12 @@ private def inlineYulHost (context : Context) : InlineYul.Host (StateT Runtime S
     call := fun request runtime => do
       let target := request.target % (2 ^ 160)
       let gas := some request.gas
-      let (call, state) ← match request.value? with
-        | none =>
+      let (call, state) ← match request.kind with
+        | .staticcall =>
             emitLowLevelCall context runtime.state .staticcall target request.input 0 gas
-        | some value =>
+        | .delegatecall =>
+            emitLowLevelCall context runtime.state .delegatecall target request.input 0 gas
+        | .call value =>
             if context.construction then
               emitLowLevelCall context runtime.state .call target request.input value gas
             else

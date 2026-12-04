@@ -253,6 +253,31 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn(".assign (.external 1) .calldatasize", lean)
         self.assertIn(".assign (.external 2) (.calldataload (.literal 1))", lean)
 
+    def test_imports_native_calldata_forwarding(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract ForwardingFixture {
+                function forward(address target) external {
+                    assembly ("memory-safe") {
+                        let ptr := mload(0x40)
+                        calldatacopy(ptr, 0, calldatasize())
+                        if iszero(delegatecall(gas(), target, ptr, calldatasize(), 0, 0)) {
+                            returndatacopy(ptr, 0, returndatasize())
+                            revert(ptr, returndatasize())
+                        }
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Forward.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Forward.sol", "ForwardingFixture")
+        lean = importer.render_module(ast, "Forward.sol", "ForwardingFixture", "DirectImport", True)
+        self.assertIn('.calldataCopy (.read (.local "ptr")) (.literal 0) .calldatasize', lean)
+        self.assertIn("(.delegatecall .gas (.read (.external 0))", lean)
+
     def test_imports_bytes_memory_and_contract_bindings(self):
         source = """
             pragma solidity ^0.8.28;

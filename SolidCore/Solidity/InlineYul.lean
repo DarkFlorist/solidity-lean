@@ -44,6 +44,7 @@ inductive Expr where
   | calldatasize
   | calldataload (offset : Expr)
   | staticcall (gas target inputOffset inputSize outputOffset outputSize : Expr)
+  | delegatecall (gas target inputOffset inputSize outputOffset outputSize : Expr)
   | call (gas target value inputOffset inputSize outputOffset outputSize : Expr)
   | returndatasize
   | create (value offset size : Expr)
@@ -56,6 +57,7 @@ inductive Stmt where
   | mstore (offset value : Expr)
   | mstore8 (offset value : Expr)
   | mcopy (target offset size : Expr)
+  | calldataCopy (target offset size : Expr)
   | extcodecopy (account target offset size : Expr)
   | returnBytes (offset size : Expr)
   | revert (offset size : Expr)
@@ -172,11 +174,17 @@ private def Frame.assign (frame : Frame) (target : Ref) (value : Word) :
   | .external index =>
       pure { frame with externals := frame.externals.set! index value }
 
+inductive CallKind where
+  | staticcall
+  | delegatecall
+  | call (value : Word)
+  deriving BEq
+
 structure CallRequest where
   gas : Word
   target : Word
   input : List Nat
-  value? : Option Word := none
+  kind : CallKind
 
 structure CallResponse where
   success : Bool
@@ -226,12 +234,12 @@ private def Memory.bufferSlice (memory : Memory) (offset size : Word) :
   else throw (.memoryBounds offset size)
 
 private def evalCall [Monad m] (host : Host m) (gas target : Word)
-    (value? : Option Word) (inOffset inSize outOffset outSize : Word) : EvalM m Word := do
+    (kind : CallKind) (inOffset inSize outOffset outSize : Word) : EvalM m Word := do
   let frame ← get
   let input ← fromExcept (frame.memory.bufferSlice inOffset inSize)
   if !frame.memory.writable outOffset outSize then
     throw (.memoryBounds outOffset outSize)
-  let response ← hostAction (host.call { gas, target, input, value? })
+  let response ← hostAction (host.call { gas, target, input, kind })
   let memory ← fromExcept (frame.memory.writeBytes outOffset (response.output.take outSize))
   set { frame with memory, returndata := response.output }
   pure (if response.success then 1 else 0)
@@ -269,14 +277,16 @@ private def Expr.eval [Monad m] (host : Host m) : Expr → EvalM m Word
       let offset ← offset.eval host
       let bytes := (host.calldata.drop offset).take 32
       pure (Precompile.bytesToWordBE (bytes ++ List.replicate (32 - bytes.length) 0))
-  | .staticcall gasExpr target inOffset inSize outOffset outSize => do
+  | expr@(.staticcall gasExpr target inOffset inSize outOffset outSize)
+  | expr@(.delegatecall gasExpr target inOffset inSize outOffset outSize) => do
       let outSize ← outSize.eval host
       let outOffset ← outOffset.eval host
       let inSize ← inSize.eval host
       let inOffset ← inOffset.eval host
       let target ← target.eval host
       let gas ← gasExpr.eval host
-      evalCall host gas target none inOffset inSize outOffset outSize
+      let kind := match expr with | .delegatecall .. => .delegatecall | _ => .staticcall
+      evalCall host gas target kind inOffset inSize outOffset outSize
   | .call gasExpr target value inOffset inSize outOffset outSize => do
       let outSize ← outSize.eval host
       let outOffset ← outOffset.eval host
@@ -285,7 +295,7 @@ private def Expr.eval [Monad m] (host : Host m) : Expr → EvalM m Word
       let value ← value.eval host
       let target ← target.eval host
       let gas ← gasExpr.eval host
-      evalCall host gas target (some value) inOffset inSize outOffset outSize
+      evalCall host gas target (.call value) inOffset inSize outOffset outSize
   | .returndatasize => return (← get).returndata.length
   | .create value offset size => do
       let size ← size.eval host
@@ -316,7 +326,8 @@ private def Expr.check (externals : Nat) (locals : List String) : Expr → Excep
       left.check externals locals
       right.check externals locals
       modulus.check externals locals
-  | .staticcall gasExpr target inOffset inSize outOffset outSize => do
+  | .staticcall gasExpr target inOffset inSize outOffset outSize
+  | .delegatecall gasExpr target inOffset inSize outOffset outSize => do
       gasExpr.check externals locals
       target.check externals locals
       inOffset.check externals locals
@@ -373,7 +384,8 @@ private def checkStmts (externals : Nat) :
           offset.check externals locals
           value.check externals locals
           checkStmts externals fuel locals rest
-      | .returndataCopy target offset size | .mcopy target offset size =>
+      | .returndataCopy target offset size | .mcopy target offset size
+      | .calldataCopy target offset size =>
           target.check externals locals
           offset.check externals locals
           size.check externals locals
@@ -425,7 +437,7 @@ def Block.writesCanonicalAddress (assembly : Block) (index : Nat) : Bool :=
     | _ => false
 
 private def Expr.hostEffect : Expr → Nat
-  | .call .. | .create .. | .create2 .. => 2
+  | .call .. | .delegatecall .. | .create .. | .create2 .. => 2
   | .gas | .address | .staticcall .. => 1
   | .bitNot value | .isZero value | .mload value | .calldataload value => value.hostEffect
   | .binary _ left right => max left.hostEffect right.hostEffect
@@ -438,7 +450,8 @@ def Block.hostEffect (assembly : Block) : Nat :=
       | .declare _ value | .assign _ value | .ifThen value _ => value.hostEffect
       | .mstore offset value | .mstore8 offset value | .returnBytes offset value | .revert offset value =>
           max offset.hostEffect value.hostEffect
-      | .returndataCopy target offset size | .mcopy target offset size =>
+      | .returndataCopy target offset size | .mcopy target offset size
+      | .calldataCopy target offset size =>
           max target.hostEffect (max offset.hostEffect size.hostEffect)
       | .extcodecopy account target offset size =>
           max 1 (max account.hostEffect (max target.hostEffect (max offset.hostEffect size.hostEffect))))) 0
@@ -496,6 +509,17 @@ private def evalStmts [Monad m] (host : Host m) :
           let frame ← get
           let bytes ← fromExcept (frame.memory.bufferSlice offset size)
           let memory ← fromExcept (frame.memory.writeBytes target bytes)
+          set { frame with memory }
+      | .calldataCopy target offset size =>
+          let size ← size.eval host
+          let offset ← offset.eval host
+          let target ← target.eval host
+          let frame ← get
+          -- Reject impractically large EVM memory expansion before materializing the bytes.
+          if size != 0 && (target + size > 2 ^ 25 || !frame.memory.writable target size) then
+            throw (.memoryBounds target size)
+          let memory ← fromExcept (frame.memory.writeBytes target
+            (paddedPrefix size (host.calldata.drop offset)))
           set { frame with memory }
       | .extcodecopy account target offset size =>
           let size ← size.eval host

@@ -1669,7 +1669,7 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
             return f"(.{op} {expr(arguments[0])})"
         if name in {"gas", "address", "calldatasize", "returndatasize"} and not arguments:
             return f".{name}"
-        if (name, len(arguments)) in {("staticcall", 6), ("call", 7), ("create", 3), ("create2", 4)}:
+        if (name, len(arguments)) in {("staticcall", 6), ("delegatecall", 6), ("call", 7), ("create", 3), ("create2", 4)}:
             return f"(.{name} " + " ".join(map(expr, arguments)) + ")"
         if name in {"mload", "calldataload"} and len(arguments) == 1:
             return f"(.{name} {expr(arguments[0])})"
@@ -1709,8 +1709,8 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
                 if (builtin, len(arguments)) == ("extcodecopy", 4):
                     body.append(".extcodecopy " + " ".join(map(expr, arguments)))
                     continue
-                if builtin in {"returndatacopy", "mcopy"} and len(arguments) == 3:
-                    constructor = "returndataCopy" if builtin == "returndatacopy" else builtin
+                if builtin in {"returndatacopy", "calldatacopy", "mcopy"} and len(arguments) == 3:
+                    constructor = {"returndatacopy": "returndataCopy", "calldatacopy": "calldataCopy"}.get(builtin, builtin)
                     body.append(f".{constructor} " + " ".join(map(expr, arguments)))
                     continue
                 if builtin not in {"mstore", "mstore8", "revert", "return"} or len(arguments) != 2:

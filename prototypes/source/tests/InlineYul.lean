@@ -141,7 +141,7 @@ private def bubbleFailure : Block :=
 
 #guard match bubbleFailure.check, (runWith testHost bubbleFailure.body #[1]).run [] with
   | .ok _, (.ok (.reverted [0xab]), [request]) =>
-      request.target == 9 && request.value? == some 19 && request.input.isEmpty
+      request.target == 9 && request.kind == .call 19 && request.input.isEmpty
   | _, _ => false
 
 #guard match run
@@ -153,4 +153,18 @@ private def bubbleFailure : Block :=
 
 #guard match run [.returndataCopy (.literal 0) (.literal 1) (.literal 0)] #[] with
   | .error .returndataBounds => true
+  | _ => false
+
+
+#guard match (runWith { testHost with calldata := [0x12, 0x34, 0x56] }
+    [.declare "ptr" (.mload (.literal 0x40)),
+     .calldataCopy (.read (.local "ptr")) (.literal 1) (.literal 4),
+     .assign (.external 0)
+       (.delegatecall .gas (.literal 0xbeef) (.read (.local "ptr")) (.literal 4)
+         (.literal 0) (.literal 0)),
+     .returndataCopy (.read (.local "ptr")) (.literal 0) .returndatasize,
+     .revert (.read (.local "ptr")) .returndatasize] #[1]).run [] with
+  | (.ok (.reverted [0xab]), [request]) =>
+      request.kind == .delegatecall && request.target == 0xbeef &&
+      request.input == [0x34, 0x56, 0, 0]
   | _ => false
