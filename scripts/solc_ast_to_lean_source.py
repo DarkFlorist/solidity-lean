@@ -1688,6 +1688,8 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
             return f"(.{name} " + " ".join(map(expr, arguments)) + ")"
         if name in {"mload", "calldataload"} and len(arguments) == 1:
             return f"(.{name} {expr(arguments[0])})"
+        if name == "keccak256" and len(arguments) == 2:
+            return "(.keccak256 " + " ".join(map(expr, arguments)) + ")"
         if name == "mulmod" and len(arguments) == 3:
             return "(.mulmod " + " ".join(map(expr, arguments)) + ")"
         if name in {"add", "sub", "mul", "div", "mod", "eq", "lt", "gt", "or", "and", "shr", "byte"} and len(arguments) == 2:
@@ -1731,6 +1733,9 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
                 if builtin in {"log0", "log1", "log2", "log3", "log4"} and len(arguments) == 2 + int(builtin[-1]):
                     offset, size, *topics = map(expr, arguments)
                     body.append(f".log {offset} {size} {lean_list(topics)}")
+                    continue
+                if builtin == "pop" and len(arguments) == 1:
+                    body.append(f".pop {expr(arguments[0])}")
                     continue
                 if builtin == "invalid" and not arguments:
                     body.append(".invalid")

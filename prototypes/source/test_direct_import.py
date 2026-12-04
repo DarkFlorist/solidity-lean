@@ -392,6 +392,27 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn(".assign (.external 1) (.read (.external 0))", lean)
         self.assertIn('externals := ["store", "result"], storageSlots := [0, 1], storageSlotReads := [0]', lean)
 
+    def test_imports_native_keccak_and_pop(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract HashFixture {
+                function digest(bytes memory data) external pure returns (bytes32 result) {
+                    assembly ("memory-safe") {
+                        pop(data)
+                        result := keccak256(add(data, 32), mload(data))
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Hash.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Hash.sol", "HashFixture")
+        lean = importer.render_module(ast, "Hash.sol", "HashFixture", "DirectImport", True)
+        self.assertIn(".pop (.read (.external 0))", lean)
+        self.assertIn(".assign (.external 1) (.keccak256", lean)
+
     def test_imports_bytes_memory_and_contract_bindings(self):
         source = """
             pragma solidity ^0.8.28;

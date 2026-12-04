@@ -1,4 +1,5 @@
 import SolidCore.Solidity.Shared.Precompile
+import SolidCore.Solidity.Keccak
 
 /-! Straight-line inline Yul word operations. The enclosing Solidity
 interpreter supplies the external word bindings. Yul declarations remain
@@ -39,6 +40,7 @@ inductive Expr where
   | binary (op : BinaryOp) (left right : Expr)
   | mulmod (left right modulus : Expr)
   | mload (offset : Expr)
+  | keccak256 (offset size : Expr)
   | gas
   | address
   | calldatasize
@@ -54,6 +56,7 @@ inductive Expr where
 inductive Stmt where
   | declare (name : String) (value : Expr)
   | assign (target : Ref) (value : Expr)
+  | pop (value : Expr)
   | mstore (offset value : Expr)
   | mstore8 (offset value : Expr)
   | mcopy (target offset size : Expr)
@@ -293,6 +296,11 @@ private def Expr.eval [Monad m] (host : Host m) : Expr → EvalM m Word
   | .mload offset => do
       let offset ← offset.eval host
       fromExcept ((← get).memory.readWord offset)
+  | .keccak256 offset size => do
+      let size ← size.eval host
+      let offset ← offset.eval host
+      let bytes ← fromExcept ((← get).memory.bufferSlice offset size)
+      pure (Precompile.bytesToWordBE (Source.Keccak.keccak256Bytes bytes))
   | .gas => hostAction host.gas
   | .address => pure (host.address % 2 ^ 160)
   | .calldatasize => pure host.calldata.length
@@ -348,6 +356,9 @@ private def Expr.check (externals : Nat) (storageSlots : List Nat) (locals : Lis
   | .binary _ left right => do
       left.check externals storageSlots locals
       right.check externals storageSlots locals
+  | .keccak256 offset size => do
+      offset.check externals storageSlots locals
+      size.check externals storageSlots locals
   | .mulmod left right modulus => do
       left.check externals storageSlots locals
       right.check externals storageSlots locals
@@ -405,6 +416,9 @@ private def checkStmts (externals : Nat) (storageSlots : List Nat) :
       | .assign target value =>
           value.check externals storageSlots locals
           target.check externals locals
+          checkStmts externals storageSlots fuel locals rest
+      | .pop value =>
+          value.check externals storageSlots locals
           checkStmts externals storageSlots fuel locals rest
       | .mstore offset value | .mstore8 offset value | .returnBytes offset value | .revert offset value =>
           offset.check externals storageSlots locals
@@ -491,14 +505,14 @@ private def Expr.hostEffect : Expr → Nat
   | .call .. | .delegatecall .. | .create .. | .create2 .. => 2
   | .gas | .address | .staticcall .. => 1
   | .bitNot value | .isZero value | .mload value | .calldataload value => value.hostEffect
-  | .binary _ left right => max left.hostEffect right.hostEffect
+  | .binary _ left right | .keccak256 left right => max left.hostEffect right.hostEffect
   | .mulmod left right modulus => max left.hostEffect (max right.hostEffect modulus.hostEffect)
   | .literal _ | .read _ | .calldatasize | .returndatasize => 0
 
 def Block.hostEffect (assembly : Block) : Nat :=
   (allStmts (stmtCount assembly.body) assembly.body).foldl (fun effect stmt =>
     max effect (match stmt with
-      | .declare _ value | .assign _ value | .ifThen value _ => value.hostEffect
+      | .declare _ value | .assign _ value | .ifThen value _ | .pop value => value.hostEffect
       | .mstore offset value | .mstore8 offset value | .returnBytes offset value | .revert offset value =>
           max offset.hostEffect value.hostEffect
       | .returndataCopy target offset size | .mcopy target offset size
@@ -543,6 +557,8 @@ private def evalStmts [Monad m] (host : Host m) :
       | .assign target value =>
           let word ← value.eval host
           set (← fromExcept ((← get).assign target word))
+      | .pop value =>
+          let _ ← value.eval host
       | .mstore offset value =>
           let word ← value.eval host
           let offset ← offset.eval host

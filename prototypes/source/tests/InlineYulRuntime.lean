@@ -492,3 +492,24 @@ private def checksNativeSlotBinding (assignSlot : Bool) : Bool :=
       | some (.storageSlotRef 0xcafe shape) => shape == layout
       | _ => false
   | _ => false
+
+#guard
+  let context := { Context.empty with gasleft := 100000 }
+  let (rt, data) := (Runtime.ofState State.empty).allocMemory (.bytes [0x61, 0x62, 0x63])
+  let rt := (rt.declareLocal "data" data).declareLocal "result" (.fixedBytes 32 0)
+  let binding := InlineYul.Expr.read (.external 0)
+  let payload := InlineYul.Expr.binary .add binding (.literal 32)
+  let size := InlineYul.Expr.mload binding
+  let assembly : InlineYul.Block :=
+    { externals := ["data", "result"]
+      body :=
+        [.pop (.staticcall .gas (.literal 4) payload size (.literal 0) (.literal 0)),
+         .assign (.external 1) (.keccak256 payload size)] }
+  match SolI.runFromContext 4 context (Stmt.eval 1 [] context rt (.inlineYul assembly)) with
+  | .ok (.normal out) =>
+      match out.lookupLocal? "result", out.state.externalInteractions with
+      | some (.fixedBytes 32 digest), [.lowLevelCall call] =>
+          digest == 0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45 &&
+          call.target == 4 && call.success
+      | _, _ => false
+  | _ => false

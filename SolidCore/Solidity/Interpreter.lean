@@ -10094,7 +10094,11 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
                 | some layout =>
                     if word == Shared.wordModulus then some current
                     else current.assignStorageRefValue? name (.storageSlotRef word layout)
-                | none => current.assignLocalRaw? name (.word word)) updated
+                | none =>
+                    let value := match current.lookupLocal? name with
+                      | some (.fixedBytes 32 _) => Value.fixedBytes 32 word
+                      | _ => Value.word word
+                    current.assignLocalRaw? name value) updated
           match result with
           | some finalRuntime => pure (.normal finalRuntime)
           | none => pure (.reverted updated .typeMismatch)
