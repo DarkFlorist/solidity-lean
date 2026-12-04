@@ -1667,53 +1667,61 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
         if name in {"not", "iszero"} and len(arguments) == 1:
             op = "bitNot" if name == "not" else "isZero"
             return f"(.{op} {expr(arguments[0])})"
-        if name == "gas" and not arguments:
-            return ".gas"
-        if name == "staticcall" and len(arguments) == 6:
-            return "(.staticcall " + " ".join(map(expr, arguments)) + ")"
+        if name in {"gas", "returndatasize"} and not arguments:
+            return f".{name}"
+        if (name, len(arguments)) in {("staticcall", 6), ("call", 7)}:
+            return f"(.{name} " + " ".join(map(expr, arguments)) + ")"
         if name == "mload" and len(arguments) == 1:
             return f"(.mload {expr(arguments[0])})"
         if name == "mulmod" and len(arguments) == 3:
             return "(.mulmod " + " ".join(map(expr, arguments)) + ")"
-        if name in {"add", "sub", "mul", "div", "mod", "eq", "lt", "gt", "or", "shr", "byte"} and len(arguments) == 2:
+        if name in {"add", "sub", "mul", "div", "mod", "eq", "lt", "gt", "or", "and", "shr", "byte"} and len(arguments) == 2:
             return f"(.binary .{name} " + " ".join(map(expr, arguments)) + ")"
         reject(f"unsupported word operation {name!r}")
 
-    body = []
-    for statement in block["statements"]:
-        kind = statement["nodeType"]
-        if kind == "YulVariableDeclaration" and len(statement["variables"]) == 1:
-            variable = statement["variables"][0]
-            name = variable["name"]
-            if variable["nodeType"] != "YulTypedName" or variable.get("type") or name in locals_:
-                reject(f"invalid Yul local declaration {name!r}")
-            value = statement.get("value")
-            rhs = expr(value) if value is not None else "(.literal 0)"
-            body.append(f".declare {lean_string(name)} {rhs}")
-            locals_.add(name)
-        elif kind == "YulAssignment" and len(statement["variableNames"]) == 1:
-            rhs = expr(statement["value"])
-            body.append(f".assign {ref(statement['variableNames'][0])} {rhs}")
-        elif kind == "YulExpressionStatement":
-            call = statement["expression"]
-            if call["nodeType"] != "YulFunctionCall":
-                reject("expected a statement-level builtin call")
-            builtin = call["functionName"]["name"]
-            arguments = call["arguments"]
-            if builtin not in {"mstore", "revert"} or len(arguments) != 2:
-                reject(f"unsupported statement builtin {builtin!r}")
-            offset, operand = arguments
-            if builtin == "mstore" and offset["nodeType"] == "YulLiteral":
-                if 32 < word_literal(offset) < 128:
-                    reject("mstore overlaps the reserved memory words")
-            if builtin == "revert" and all(arg["nodeType"] == "YulLiteral" for arg in arguments):
-                start, size = map(word_literal, arguments)
-                if size and start + size > 64:
-                    reject("revert reads outside scratch memory")
-            body.append(f".{builtin} {expr(offset)} {expr(operand)}")
-        else:
-            reject(f"unsupported statement {kind}")
+    def render_stmts(statements: list[dict[str, Any]]) -> list[str]:
+        outer_locals = locals_.copy()
+        body = []
+        for statement in statements:
+            kind = statement["nodeType"]
+            if kind == "YulVariableDeclaration" and len(statement["variables"]) == 1:
+                variable = statement["variables"][0]
+                name = variable["name"]
+                if variable["nodeType"] != "YulTypedName" or variable.get("type") or name in locals_:
+                    reject(f"invalid Yul local declaration {name!r}")
+                value = statement.get("value")
+                rhs = expr(value) if value is not None else "(.literal 0)"
+                body.append(f".declare {lean_string(name)} {rhs}")
+                locals_.add(name)
+            elif kind == "YulAssignment" and len(statement["variableNames"]) == 1:
+                rhs = expr(statement["value"])
+                body.append(f".assign {ref(statement['variableNames'][0])} {rhs}")
+            elif kind == "YulIf":
+                condition = expr(statement["condition"])
+                branch = render_stmts(statement["body"]["statements"])
+                body.append(f".ifThen {condition} {lean_list(branch)}")
+            elif kind == "YulExpressionStatement":
+                call = statement["expression"]
+                if call["nodeType"] != "YulFunctionCall":
+                    reject("expected a statement-level builtin call")
+                builtin = call["functionName"]["name"]
+                arguments = call["arguments"]
+                if (builtin, len(arguments)) == ("returndatacopy", 3):
+                    body.append(".returndataCopy " + " ".join(map(expr, arguments)))
+                    continue
+                if builtin not in {"mstore", "revert"} or len(arguments) != 2:
+                    reject(f"unsupported statement builtin {builtin!r}")
+                offset, operand = arguments
+                if builtin == "mstore" and offset["nodeType"] == "YulLiteral":
+                    if 32 < word_literal(offset) < 128:
+                        reject("mstore overlaps the reserved memory words")
+                body.append(f".{builtin} {expr(offset)} {expr(operand)}")
+            else:
+                reject(f"unsupported statement {kind}")
+        locals_.intersection_update(outer_locals)
+        return body
 
+    body = render_stmts(block["statements"])
     if seen_references != references.keys():
         reject("unused Solidity reference metadata")
     bindings = lean_list([lean_string(YUL_WORD_BINDINGS_BY_ID[key]) for key in externals])

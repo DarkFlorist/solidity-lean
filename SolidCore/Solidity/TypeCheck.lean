@@ -11357,7 +11357,9 @@ def checkStmt (env : CheckEnv) :
           (TypeError.unsupported ("unsupported inline Yul local binding: " ++ name))
       require (assembly.externals.eraseDups.length == assembly.externals.length)
         (TypeError.unsupported "duplicate inline Yul binding")
-      if assembly.usesHost then
+      if assembly.hostEffect == 2 then
+        requireCallMutabilityAllowed env .nonpayable
+      else if assembly.hostEffect == 1 then
         requireCallMutabilityAllowed env .view
       match assembly.check with
       | .ok _ => Except.ok { source := stmt }

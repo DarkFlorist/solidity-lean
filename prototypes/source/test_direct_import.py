@@ -252,4 +252,32 @@ class DirectImportTests(unittest.TestCase):
         lean = importer.render_module(ast, "Reference.sol", "ReferenceFixture", "DirectImport", True)
         self.assertIn('externals := ["target", "data", "success", "output"]', lean)
         self.assertIn('(.staticcall .gas (.read (.external 0))', lean)
+
+    def test_imports_call_failure_branch_and_returndata(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract CallFixture {
+                function invoke(address target, bytes memory data) external payable {
+                    assembly ("memory-safe") {
+                        let success := call(gas(), target, 7, add(data, 32), mload(data), 0, 0)
+                        if iszero(success) {
+                            let size := returndatasize()
+                            let ptr := mload(0x40)
+                            returndatacopy(ptr, 0, size)
+                            revert(ptr, size)
+                        }
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Call.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Call.sol", "CallFixture")
+        lean = importer.render_module(ast, "Call.sol", "CallFixture", "DirectImport", True)
+        self.assertIn('(.call .gas (.read (.external 0)) (.literal 7)', lean)
+        self.assertIn('.ifThen (.isZero (.read (.local "success")))', lean)
+        self.assertIn('.declare "size" .returndatasize', lean)
+        self.assertIn('.returndataCopy (.read (.local "ptr"))', lean)
         self.assertIn('(.mload (.read (.external 1)))', lean)

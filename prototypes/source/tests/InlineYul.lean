@@ -74,9 +74,9 @@ private def bufferedCall : List Stmt :=
    .assign (.external 0)
      (.staticcall .gas (.literal 5) (.literal 0x80) (.literal 32) (.literal 0) (.literal 32))]
 
-private def testHost : Host (StateM (List StaticRequest)) :=
+private def testHost : Host (StateM (List CallRequest)) :=
   { gas := pure 123
-    staticcall := fun request => do
+    call := fun request => do
       modify (request :: ·)
       pure { success := false, output := [0xab] } }
 
@@ -104,4 +104,31 @@ private def typedBuffer : Memory :=
 
 #guard match typedBuffer.writeWord 0xa0 17 with
   | .error (.memoryBounds 0xa0 32) => true
+  | _ => false
+
+private def bubbleFailure : Block :=
+  { externals := ["success"]
+    body :=
+      [.assign (.external 0)
+         (.call .gas (.literal 9) (.literal 19) (.literal 0) (.literal 0) (.literal 0) (.literal 0)),
+       .ifThen (.isZero (.read (.external 0)))
+         [.declare "size" .returndatasize,
+          .returndataCopy (.literal 0x80) (.literal 0) (.read (.local "size")),
+          .revert (.literal 0x80) (.read (.local "size"))],
+       .revert (.literal 0) (.literal 0)] }
+
+#guard match bubbleFailure.check, (runWith testHost bubbleFailure.body #[1]).run [] with
+  | .ok _, (.ok (.reverted [0xab]), [request]) =>
+      request.target == 9 && request.value? == some 19 && request.input.isEmpty
+  | _, _ => false
+
+#guard match run
+    [.declare "outer" (.literal 1),
+     .ifThen (.literal 1) [.declare "inner" (.literal 7), .assign (.local "outer") (.read (.local "inner"))],
+     .assign (.external 0) (.read (.local "outer"))] #[0] with
+  | .ok (.normal bindings _) => bindings == #[7]
+  | _ => false
+
+#guard match run [.returndataCopy (.literal 0) (.literal 1) (.literal 0)] #[] with
+  | .error .returndataBounds => true
   | _ => false

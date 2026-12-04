@@ -351,6 +351,7 @@ def listGet? {α : Type} : List α -> Nat -> Option α
 inductive ExceptionalHalt where
   | invalidOpcode
   | outOfGas
+  | returndataOutOfBounds
   deriving Repr, BEq
 
 inductive RevertData where
@@ -1278,6 +1279,7 @@ structure Runtime where
       trailing bytes are zero. Internal calls share this frame. -/
   scratch : List Byte := []
   yulTemporaryMemory : List (Nat × Byte) := []
+  returndata : List Byte := []
   deriving Repr
 
 def Runtime.loadScratchWord (runtime : Runtime) (offset : Nat) : Word :=
@@ -1316,7 +1318,11 @@ def Runtime.recordExternalInteraction
   -- arrives through `adoptWorld`. Balance flows ONLY through adoption; this
   -- helper only records the interaction transcript (not world-observable, so
   -- it does not touch `worldMutatedSinceAdoption`).
+  let returndata := match interaction with
+    | .lowLevelCall result => result.output
+    | .contractCreation result => if result.success then [] else result.output
   { runtime with
+    returndata
     state :=
       { runtime.state with
         externalInteractions :=
@@ -9930,10 +9936,17 @@ private def inlineYulHost (context : Context) : InlineYul.Host (StateT Runtime S
   { gas := fun runtime => do
       let gas ← emitGasleft
       pure (gas, runtime)
-    staticcall := fun request runtime => do
+    call := fun request runtime => do
       let target := request.target % (2 ^ 160)
-      let (call, state) ← emitLowLevelCall context runtime.state
-        .staticcall target request.input 0 (some request.gas)
+      let gas := some request.gas
+      let (call, state) ← match request.value? with
+        | none =>
+            emitLowLevelCall context runtime.state .staticcall target request.input 0 gas
+        | some value =>
+            if context.construction then
+              emitLowLevelCall context runtime.state .call target request.input value gas
+            else
+              selfDispatchCall context runtime.state .call target request.input value gas
       let updated := { runtime with state }
       pure ({ success := call.success, output := call.output },
         updated.recordExternalInteraction (.lowLevelCall call)) }
@@ -9969,8 +9982,9 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
           temporary := runtime.yulTemporaryMemory
           allocated := inputs.filterMap Prod.snd }
       let (outcome, updated) ← (InlineYul.runWith (inlineYulHost context)
-        assembly.body (inputs.map Prod.fst).toArray memory).run runtime
+        assembly.body (inputs.map Prod.fst).toArray memory runtime.returndata).run runtime
       match outcome with
+      | .error .returndataBounds => pure (.reverted updated (.exceptional .returndataOutOfBounds))
       | .error _ => pure (.reverted updated .typeMismatch)
       | .ok (.reverted bytes) => pure (.reverted updated (RevertData.fromRawBytes bytes))
       | .ok (.normal outputs memory) =>

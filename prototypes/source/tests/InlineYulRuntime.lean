@@ -115,3 +115,47 @@ private def checksBytesArgument : Bool :=
   | _ => false
 
 #guard checksBytesArgument
+
+private def checksYulCall : Bool :=
+  let context := { Context.empty with gasleft := 100000 }
+  let runtime := (Runtime.ofState State.empty).declareLocal "success" (.word 1)
+  let assembly : InlineYul.Block :=
+    { externals := ["success"]
+      body :=
+        [.assign (.external 0)
+          (.call .gas (.literal 0xbeef) (.literal 19) (.literal 0) (.literal 0) (.literal 0) (.literal 0))] }
+  match SolI.runFromContext 4 context (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
+  | .ok (.normal updated) =>
+      match updated.lookupLocal? "success", updated.state.externalInteractions with
+      | some (.word 0), [.lowLevelCall call] =>
+          call.kind == .call && call.target == 0xbeef && call.value == 19 && call.gas? == some 100000
+      | _, _ => false
+  | _ => false
+
+#guard checksYulCall
+
+private def checksYulCallBubble : Bool :=
+  let context := Context.empty
+  let response := [0xab, 0xcd, 0xef]
+  let responder := responderOfResults
+    [{ kind := .call, target := 0xbeef, calldata := [0x55], success := false,
+       output := response }] []
+  let (runtime, data) := (Runtime.ofState State.empty).allocMemory (.bytes [0x55])
+  let runtime := runtime.declareLocal "data" data
+  let assembly : InlineYul.Block :=
+    { externals := ["data"]
+      body :=
+        [.declare "success"
+          (.call .gas (.literal 0xbeef) (.literal 0)
+            (.binary .add (.read (.external 0)) (.literal 32))
+            (.mload (.read (.external 0))) (.literal 0) (.literal 32)),
+         .ifThen (.isZero (.read (.local "success")))
+           [.declare "ptr" (.mload (.literal 0x40)),
+            .returndataCopy (.read (.local "ptr")) (.literal 0) .returndatasize,
+            .revert (.read (.local "ptr")) .returndatasize]] }
+  match SolI.runWith responder (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
+  | .ok (.reverted updated (.raw bytes)) =>
+      bytes == response && updated.returndata == response
+  | _ => false
+
+#guard checksYulCallBubble
