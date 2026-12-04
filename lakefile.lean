@@ -1,8 +1,11 @@
 import Lake
 open Lake DSL
 
+-- Lean 4.36 ports of danrobinson/EVMYulLean @ b08573c and
+-- danrobinson/evm-interaction @ c939817, hosted as `deps/*-lean-4.36` branches
+-- of this repository until proper forks exist.
 require evmyul from git
-  "https://github.com/danrobinson/EVMYulLean.git" @ "b08573c65e33feb5331abe2b7c1d76be89bb8eff"
+  "https://github.com/DarkFlorist/solidity-lean.git" @ "c1ec6bf66f420fa73ddac363e7dc0bf65eec5f5f"
 
 -- The shared "language of composition": the interaction monad, Query/Answer,
 -- OpenWorld, and ForwardRel, extracted verbatim from evm-compiler. Consumed as a
@@ -10,7 +13,7 @@ require evmyul from git
 -- hash-check (scripts/check_shared_interaction_hashes.py) guarantees its
 -- Simulation sources stay byte-identical to evm-compiler's.
 require «evm-interaction» from git
-  "https://github.com/danrobinson/evm-interaction.git" @ "c939817c55f966dab97e1ba8df05ceca1fdfbdb2"
+  "https://github.com/DarkFlorist/solidity-lean.git" @ "5378c72ab39c83dc737329368516db0cf4f9d4d9"
 
 package «solidity-lean» where
   leanOptions := #[
