@@ -487,6 +487,36 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn('externals := ["input", "result"], memoryStructs := [0, 1]', lean)
         self.assertIn('.mcopy (.read (.local "ptr")) (.read (.external 0)) (.literal 32)', lean)
 
+    def test_qualifies_inherited_struct_annotations_by_declaration(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract State {
+                struct Question { uint256 id; }
+            }
+            contract Book is State {
+                function echo(Question calldata item) external pure returns (Question memory) {
+                    return item;
+                }
+            }
+            contract Consumer {
+                struct Question { bool unrelated; }
+                function read(Book book, Book.Question calldata item) external view returns (uint256) {
+                    Book.Question memory result = book.echo(item);
+                    return result.id;
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Inherited.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Inherited.sol", "Consumer")
+        lean = importer.render_module(ast, "Inherited.sol", "Consumer", "DirectImport", True)
+        inherited = 'Ty.user ({ segments := ["State", "Question"] })'
+        self.assertIn(f'name := some "item", ty := {inherited}', lean)
+        self.assertIn(f'name := some "result", ty := {inherited}', lean)
+        self.assertNotIn('Ty.user ({ segments := ["Question"] })', lean)
+
     def test_imports_bytes_memory_and_contract_bindings(self):
         source = """
             pragma solidity ^0.8.28;

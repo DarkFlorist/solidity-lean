@@ -866,7 +866,7 @@ def is_type_expression_node(node: dict[str, Any]) -> bool:
     return isinstance(type_identifier, str) and type_identifier.startswith("t_type$")
 
 
-def type_from_node(node: dict[str, Any], *, qualify_members: bool = False) -> str:
+def type_from_node(node: dict[str, Any]) -> str:
     node_type = node.get("nodeType")
     if node_type == "ElementaryTypeName":
         name = node.get("name")
@@ -876,14 +876,14 @@ def type_from_node(node: dict[str, Any], *, qualify_members: bool = False) -> st
             name = "address payable"
         return type_from_name(name)
     if node_type == "UserDefinedTypeName":
-        segments = node_path_segments(node, qualify_members=qualify_members)
+        segments = node_path_segments(node, qualify_members=True)
         return f"Ty.user ({path_from_segments(segments)})"
     if node_type == "Mapping":
         key_type = node.get("keyType")
         value_type = node.get("valueType")
         if not isinstance(key_type, dict) or not isinstance(value_type, dict):
             fail("Mapping missing keyType or valueType")
-        return f"Ty.mapping ({type_from_node(key_type, qualify_members=qualify_members)}) ({type_from_node(value_type, qualify_members=qualify_members)})"
+        return f"Ty.mapping ({type_from_node(key_type)}) ({type_from_node(value_type)})"
     if node_type == "ArrayTypeName":
         base_type = node.get("baseType")
         if not isinstance(base_type, dict):
@@ -895,7 +895,7 @@ def type_from_node(node: dict[str, Any], *, qualify_members: bool = False) -> st
                 fail("ArrayTypeName.length must be an object")
             length_value = array_length_nat_from_node(node)
             length_part = f"some {length_value}"
-        return f"Ty.array ({type_from_node(base_type, qualify_members=qualify_members)}) ({length_part})"
+        return f"Ty.array ({type_from_node(base_type)}) ({length_part})"
     if node_type == "FunctionTypeName":
         params = node.get("parameterTypes")
         returns = node.get("returnParameterTypes")
@@ -904,11 +904,11 @@ def type_from_node(node: dict[str, Any], *, qualify_members: bool = False) -> st
         function_visibility = str(node.get("visibility", "internal"))
         return (
             "Ty.functionWithLocations "
-            + parameter_type_list(params, qualify_members=qualify_members)
+            + parameter_type_list(params)
             + " "
             + parameter_location_list(params)
             + " "
-            + parameter_type_list(returns, qualify_members=qualify_members)
+            + parameter_type_list(returns)
             + " "
             + parameter_location_list(returns)
             + " "
@@ -995,7 +995,7 @@ def parameter_list(node: dict[str, Any]) -> str:
     return lean_list([parameter_from_node(param) for param in params])
 
 
-def parameter_type_list(node: dict[str, Any], *, qualify_members: bool = False) -> str:
+def parameter_type_list(node: dict[str, Any]) -> str:
     if node.get("nodeType") != "ParameterList":
         fail("expected ParameterList")
     params = node.get("parameters", [])
@@ -1008,7 +1008,7 @@ def parameter_type_list(node: dict[str, Any], *, qualify_members: bool = False) 
         type_name = param.get("typeName")
         if not isinstance(type_name, dict):
             fail("function type parameter missing typeName")
-        types.append(type_from_node(type_name, qualify_members=qualify_members))
+        types.append(type_from_node(type_name))
     return lean_list(types)
 
 
@@ -2209,7 +2209,7 @@ def struct_field_from_node(node: dict[str, Any]) -> str:
     type_name = node.get("typeName")
     if not isinstance(name, str) or not name or not isinstance(type_name, dict):
         fail("struct field missing name or typeName")
-    return "{ name := " + lean_string(name) + ", ty := " + type_from_node(type_name, qualify_members=True) + " }"
+    return "{ name := " + lean_string(name) + ", ty := " + type_from_node(type_name) + " }"
 
 
 def struct_decl_from_node(node: dict[str, Any]) -> str:
