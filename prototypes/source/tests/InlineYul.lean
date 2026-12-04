@@ -96,6 +96,16 @@ private def testHost : Host (StateM (List CallRequest)) :=
   | (.error (.memoryBounds 64 32), []) => true
   | _ => false
 
+#guard match (runWith { testHost with address := 2 ^ 160 + 42, calldata := [1, 2, 3] }
+    [.assign (.external 0) .address,
+     .assign (.external 1) .calldatasize,
+     .assign (.external 2) (.calldataload (.literal 1)),
+     .assign (.external 3) (.calldataload (.literal (2 ^ 256 - 1)))]
+    #[0, 0, 0, 0]).run [] with
+  | (.ok (.normal bindings _), []) =>
+      bindings == #[42, 3, 0x0203 * 256 ^ 30, 0]
+  | _ => false
+
 private def typedBuffer : Memory :=
   { freePointer := 0xc0
     allocated := [(0x80, List.replicate 31 0 ++ [2, 0x12, 0x34] ++ List.replicate 30 0)] }

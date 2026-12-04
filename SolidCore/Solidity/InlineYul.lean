@@ -40,6 +40,9 @@ inductive Expr where
   | mulmod (left right modulus : Expr)
   | mload (offset : Expr)
   | gas
+  | address
+  | calldatasize
+  | calldataload (offset : Expr)
   | staticcall (gas target inputOffset inputSize outputOffset outputSize : Expr)
   | call (gas target value inputOffset inputSize outputOffset outputSize : Expr)
   | returndatasize
@@ -190,6 +193,8 @@ structure CreateResponse where
 
 structure Host (m : Type → Type) where
   gas : m Word
+  address : Word := 0
+  calldata : List Nat := []
   call : CallRequest → m CallResponse
   code : Word → m (List Nat)
   create : CreateRequest → m CreateResponse
@@ -258,6 +263,12 @@ private def Expr.eval [Monad m] (host : Host m) : Expr → EvalM m Word
       let offset ← offset.eval host
       fromExcept ((← get).memory.readWord offset)
   | .gas => hostAction host.gas
+  | .address => pure (host.address % 2 ^ 160)
+  | .calldatasize => pure host.calldata.length
+  | .calldataload offset => do
+      let offset ← offset.eval host
+      let bytes := (host.calldata.drop offset).take 32
+      pure (Precompile.bytesToWordBE (bytes ++ List.replicate (32 - bytes.length) 0))
   | .staticcall gasExpr target inOffset inSize outOffset outSize => do
       let outSize ← outSize.eval host
       let outOffset ← outOffset.eval host
@@ -295,9 +306,9 @@ private def Ref.check (externals : Nat) (locals : List String) : Ref → Except 
       if index < externals then pure () else throw (.unknownExternal index)
 
 private def Expr.check (externals : Nat) (locals : List String) : Expr → Except Error Unit
-  | .literal _ | .gas | .returndatasize => pure ()
+  | .literal _ | .gas | .address | .calldatasize | .returndatasize => pure ()
   | .read ref => ref.check externals locals
-  | .bitNot value | .isZero value | .mload value => value.check externals locals
+  | .bitNot value | .isZero value | .mload value | .calldataload value => value.check externals locals
   | .binary _ left right => do
       left.check externals locals
       right.check externals locals
@@ -410,16 +421,16 @@ def Block.writesCanonicalBool (assembly : Block) (index : Nat) : Bool :=
 def Block.writesCanonicalAddress (assembly : Block) (index : Nat) : Bool :=
   assembly.writesOnly index fun
     | .literal value => value < 2 ^ 160
-    | .create .. | .create2 .. => true
+    | .address | .create .. | .create2 .. => true
     | _ => false
 
 private def Expr.hostEffect : Expr → Nat
   | .call .. | .create .. | .create2 .. => 2
-  | .gas | .staticcall .. => 1
-  | .bitNot value | .isZero value | .mload value => value.hostEffect
+  | .gas | .address | .staticcall .. => 1
+  | .bitNot value | .isZero value | .mload value | .calldataload value => value.hostEffect
   | .binary _ left right => max left.hostEffect right.hostEffect
   | .mulmod left right modulus => max left.hostEffect (max right.hostEffect modulus.hostEffect)
-  | .literal _ | .read _ | .returndatasize => 0
+  | .literal _ | .read _ | .calldatasize | .returndatasize => 0
 
 def Block.hostEffect (assembly : Block) : Nat :=
   (allStmts (stmtCount assembly.body) assembly.body).foldl (fun effect stmt =>

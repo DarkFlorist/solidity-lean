@@ -230,6 +230,29 @@ class DirectImportTests(unittest.TestCase):
             '(.literal 32) (.literal 32) (.literal 32))', lean,
         )
 
+    def test_imports_native_address_and_calldata_reads(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract ContextFixture {
+                function inspect() external view returns (address self, uint256 size, uint256 word) {
+                    assembly ("memory-safe") {
+                        self := address()
+                        size := calldatasize()
+                        word := calldataload(1)
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Context.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Context.sol", "ContextFixture")
+        lean = importer.render_module(ast, "Context.sol", "ContextFixture", "DirectImport", True)
+        self.assertIn(".assign (.external 0) .address", lean)
+        self.assertIn(".assign (.external 1) .calldatasize", lean)
+        self.assertIn(".assign (.external 2) (.calldataload (.literal 1))", lean)
+
     def test_imports_bytes_memory_and_contract_bindings(self):
         source = """
             pragma solidity ^0.8.28;

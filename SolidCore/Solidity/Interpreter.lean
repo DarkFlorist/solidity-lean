@@ -9943,6 +9943,8 @@ private def inlineYulHost (context : Context) : InlineYul.Host (StateT Runtime S
   { gas := fun runtime => do
       let gas ← emitGasleft
       pure (gas, runtime)
+    address := context.self
+    calldata := context.calldata
     call := fun request runtime => do
       let target := request.target % (2 ^ 160)
       let gas := some request.gas

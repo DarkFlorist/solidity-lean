@@ -236,3 +236,25 @@ private def checksNativeCreation (success : Bool) : Bool :=
 
 #guard checksNativeCreation true
 #guard checksNativeCreation false
+
+private def checksNativeContextReads : Bool :=
+  let context := { Context.empty with self := 0xbeef, calldata := [0x12, 0x34, 0x56] }
+  let runtime := (Runtime.ofState State.empty).declareLocal "self" (.word 0)
+  let runtime := runtime.declareLocal "size" (.word 0)
+  let runtime := runtime.declareLocal "word" (.word 0)
+  let assembly : InlineYul.Block :=
+    { externals := ["self", "size", "word"]
+      body :=
+        [.assign (.external 0) .address,
+         .assign (.external 1) .calldatasize,
+         .assign (.external 2) (.calldataload (.literal 1))] }
+  match SolI.runFromContext 1 context (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
+  | .ok (.normal updated) =>
+      match updated.lookupLocal? "self", updated.lookupLocal? "size",
+          updated.lookupLocal? "word" with
+      | some (.word address), some (.word size), some (.word word) =>
+          address == 0xbeef && size == 3 && word == 0x3456 * 256 ^ 30
+      | _, _, _ => false
+  | _ => false
+
+#guard checksNativeContextReads
