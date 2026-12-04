@@ -528,14 +528,98 @@ def read_standard_json_output(path: Path) -> dict[str, Any]:
     return output
 
 
+def ast_objects(value: Any):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from ast_objects(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from ast_objects(child)
+
+
+class AnalyzedSourceGraph:
+    """Resolve declaration dependencies before rendering the existing Lean AST."""
+
+    def __init__(self, output: dict[str, Any]):
+        sources = output.get("sources")
+        if not isinstance(sources, dict) or not sources:
+            fail("solc output did not contain any sources")
+        self.units = {name: source_ast(output, name) for name in sorted(sources)}
+        self.declarations = {}
+        self.owners = {}
+        self.references = {}
+        for name, ast in self.units.items():
+            for node in ast["nodes"]:
+                if node["nodeType"] in ("ImportDirective", "PragmaDirective", "UsingForDirective"):
+                    continue
+                identity = node["id"]
+                self.declarations[identity] = (name, node)
+                references = set()
+                for child in ast_objects(node):
+                    if "id" in child:
+                        self.owners[child["id"]] = identity
+                    for field in ("referencedDeclaration", "function", "declaration"):
+                        reference = child.get(field)
+                        # solc can serialize negative builtin IDs as unsigned 32-bit values.
+                        if type(reference) is int and 0 <= reference < 2**31:
+                            references.add(reference)
+                self.references[identity] = references
+
+    def for_contract(self, source: str, contract: str) -> dict[str, Any]:
+        if source not in self.units:
+            fail(f"solc output did not contain source {source!r}")
+        root = self.units[source]
+        selected = find_contract(root, contract)
+        used = set()
+        pending = [selected["id"]]
+        while pending:
+            identity = pending.pop()
+            if identity in used:
+                continue
+            used.add(identity)
+            for reference in sorted(self.references[identity]):
+                owner = self.owners.get(reference)
+                if owner is None:
+                    name, node = self.declarations[identity]
+                    fail(f"{name}:{node['src']}: declaration ID {reference} missing from analyzed sources")
+                pending.append(owner)
+
+        used_sources = {self.declarations[identity][0] for identity in used}
+        nodes = []
+        names = {}
+        for name in sorted(used_sources):
+            for node in self.units[name]["nodes"]:
+                kind = node["nodeType"]
+                if kind == "ImportDirective":
+                    if node.get("unitAlias") or any(
+                        alias.get("local") not in (None, alias["foreign"]["name"])
+                        for alias in node.get("symbolAliases", [])
+                    ):
+                        fail(f"{name}: aliased imports require source-unit scopes")
+                    continue
+                if kind == "UsingForDirective":
+                    fail(f"{name}: source-unit using directives require source-unit scopes")
+                if kind == "PragmaDirective":
+                    if len(used_sources) > 1 and node["literals"][0] != "solidity":
+                        fail(f"{name}: source-unit pragma requires source-unit scopes")
+                elif node["id"] not in used:
+                    continue
+                else:
+                    declaration_name = node["name"]
+                    previous = names.get(declaration_name)
+                    if previous is not None and previous != name:
+                        fail(f"ambiguous declaration {declaration_name!r} in {previous} and {name}")
+                    names[declaration_name] = name
+                nodes.append(node)
+        return {**root, "nodes": nodes}
+
+
 def audit_direct_import(output: dict[str, Any], analyzed_solc_028: bool) -> list[dict[str, Any]]:
-    """Try the existing renderer on each original declaration, without projection."""
-    sources = output.get("sources")
-    if not isinstance(sources, dict) or not sources:
-        fail("solc output did not contain any sources")
+    """Try rendering each declaration and its original AST dependencies."""
+    graph = AnalyzedSourceGraph(output)
     rows = []
-    for name in sorted(sources):
-        ast = source_ast(output, name)
+    for name, ast in graph.units.items():
         for declaration in contract_definitions(ast):
             contract = declaration["name"]
             row = {
@@ -548,7 +632,8 @@ def audit_direct_import(output: dict[str, Any], analyzed_solc_028: bool) -> list
             }
             try:
                 render_module(
-                    ast, name, contract, "SolidCore.Solidity.DirectImportAudit", True,
+                    graph.for_contract(name, contract), name, contract,
+                    "SolidCore.Solidity.DirectImportAudit", True,
                     analyzed_solc_028=analyzed_solc_028,
                 )
             except ImportError as exc:
@@ -2308,7 +2393,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.source_unit is not None:
             source_name = args.source_unit
-            ast = source_ast(read_standard_json_output(source), source_name)
+            output = read_standard_json_output(source)
+            ast = source_ast(output, source_name)
+            if not args.audit_coverage and args.contract is not None:
+                ast = AnalyzedSourceGraph(output).for_contract(source_name, args.contract)
         else:
             source_name, ast = run_solc_ast(resolve_executable(args.solc), source)
         if args.audit_coverage:

@@ -1,0 +1,68 @@
+"""Exercise source-graph linking with analyzed standard JSON."""
+
+import copy
+import os
+import unittest
+
+from muldiv import compile_solc, importer
+
+
+class DirectImportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.compiler = os.environ.get("SOLC", "solc")
+        cls.sources = {
+            "App.sol": '''
+                pragma solidity ^0.8.28;
+                import {Base} from "./Base.sol";
+                contract App is Base {}
+            ''',
+            "Base.sol": '''
+                pragma solidity ^0.8.28;
+                import {Token} from "./Token.sol";
+                contract Base {
+                    function peer() external pure returns (Token) {
+                        return Token(address(0));
+                    }
+                }
+                contract Unrelated {
+                    function skip() external pure { assembly { pop(0) } }
+                }
+            ''',
+            "Token.sol": '''
+                pragma solidity ^0.8.28;
+                interface Token {}
+            ''',
+        }
+        cls.output = compile_solc(cls.compiler, cls.sources, {"*": {"": ["ast"]}})
+
+    def test_links_transitive_declarations_without_editing_bodies(self):
+        original = copy.deepcopy(self.output)
+        graph = importer.AnalyzedSourceGraph(self.output)
+        ast = graph.for_contract("App.sol", "App")
+        declarations = importer.contract_definitions(ast)
+        self.assertEqual([node["name"] for node in declarations], ["App", "Base", "Token"])
+        self.assertIs(declarations[1], graph.units["Base.sol"]["nodes"][2])
+        lean = importer.render_module(ast, "App.sol", "App", "DirectImport", True)
+        self.assertIn('name := "Base"', lean)
+        self.assertIn('name := "Token"', lean)
+        self.assertEqual(self.output, original)
+
+    def test_reports_missing_dependency(self):
+        output = copy.deepcopy(self.output)
+        del output["sources"]["Token.sol"]
+        graph = importer.AnalyzedSourceGraph(output)
+        with self.assertRaisesRegex(importer.ImportError, "missing from analyzed sources"):
+            graph.for_contract("App.sol", "App")
+
+    def test_rejects_rebinding_an_import_alias(self):
+        sources = {
+            **self.sources,
+            "App.sol": self.sources["App.sol"]
+            .replace("{Base}", "{Base as Parent}")
+            .replace("is Base", "is Parent"),
+        }
+        output = compile_solc(self.compiler, sources, {"*": {"": ["ast"]}})
+        graph = importer.AnalyzedSourceGraph(output)
+        with self.assertRaisesRegex(importer.ImportError, "aliased imports"):
+            graph.for_contract("App.sol", "App")
