@@ -36,6 +36,28 @@ class DirectImportTests(unittest.TestCase):
         }
         cls.output = compile_solc(cls.compiler, cls.sources, {"*": {"": ["ast"]}})
 
+    def test_qualifies_struct_types_in_abi_decode(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract Decoder {
+                struct Item { uint256 value; }
+                function read(bytes calldata payload) external pure returns (uint256) {
+                    Item[] memory items = abi.decode(payload, (Item[]));
+                    return items[0].value;
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Decoder.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Decoder.sol", "Decoder")
+        lean = importer.render_module(ast, "Decoder.sol", "Decoder", "DirectImport", True)
+        self.assertIn(
+            'TupleItem.value (Expr.typeName (Ty.array (Ty.user ({ segments := ["Decoder", "Item"] })) (none)))',
+            lean,
+        )
+
     def test_links_transitive_declarations_without_editing_bodies(self):
         original = copy.deepcopy(self.output)
         graph = importer.AnalyzedSourceGraph(self.output)

@@ -919,7 +919,7 @@ def type_from_node(node: dict[str, Any]) -> str:
     fail(f"unsupported type node {node_type!r}")
 
 
-def type_from_expression_node(node: dict[str, Any]) -> str:
+def type_from_expression_node(node: dict[str, Any], *, qualify_members: bool = False) -> str:
     node_type = node.get("nodeType")
     if node_type == "ElementaryTypeNameExpression":
         type_name = node.get("typeName")
@@ -927,7 +927,8 @@ def type_from_expression_node(node: dict[str, Any]) -> str:
             fail("ElementaryTypeNameExpression missing typeName")
         return type_from_node(type_name)
     if node_type in ("Identifier", "MemberAccess"):
-        return f"Ty.user ({path_from_node(node)})"
+        path = path_from_segments(node_path_segments(node, qualify_members=qualify_members))
+        return f"Ty.user ({path})"
     if node_type == "IndexAccess" and is_type_expression_node(node):
         base = node.get("baseExpression")
         index = node.get("indexExpression")
@@ -938,7 +939,8 @@ def type_from_expression_node(node: dict[str, Any]) -> str:
             if not isinstance(index, dict):
                 fail("array type expression index must be an object")
             length_part = f"some {type_expression_length_nat_from_node(index)}"
-        return "Ty.array (" + type_from_expression_node(base) + ") (" + length_part + ")"
+        base_type = type_from_expression_node(base, qualify_members=qualify_members)
+        return f"Ty.array ({base_type}) ({length_part})"
     fail(f"unsupported type expression node {node_type!r}")
 
 
@@ -1261,9 +1263,14 @@ def abi_decode_type_arg_from_node(node: Any) -> str:
         components = node.get("components", [])
         if not isinstance(components, list):
             fail("TupleExpression.components must be a list")
-        return "Expr.tuple " + lean_list(
-            [tuple_item_from_node(component) for component in components]
-        )
+        items = []
+        for component in components:
+            if isinstance(component, dict) and is_type_expression_node(component):
+                ty = type_from_expression_node(component, qualify_members=True)
+                items.append(f"TupleItem.value (Expr.typeName ({ty}))")
+            else:
+                items.append(tuple_item_from_node(component))
+        return "Expr.tuple " + lean_list(items)
     return expr_from_node(node)
 
 
