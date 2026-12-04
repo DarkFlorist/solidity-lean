@@ -4113,10 +4113,21 @@ def Stmt.lowerCore? (internalFuel : Nat) (ctx? : Option StmtLoweringCtx)
           (Expr.assign (Expr.tuple lhsItems) AssignOp.assign expr) =>
           let rebuild := fun rhs =>
             Stmt.expr (Expr.assign (Expr.tuple lhsItems) AssignOp.assign rhs)
+          let lowerExternal := externalTupleAssignmentCore? storageNames env externalCallKindEnv lhsItems
+          let external :=
+            match expr with
+            | Expr.ternary cond thenExpr elseExpr => do
+                let thenCore ← lowerExternal thenExpr
+                let elseCore ← lowerExternal elseExpr
+                FunctionDecl.conditionUseCoreWithInternalCalls?
+                  internalFuel storageRefEnv env externalCallKindEnv
+                  storageNames modifiers functions freeFunctions cond
+                  (fun condCore => .ifElse condCore thenCore elseCore)
+            | _ => lowerExternal expr
           match Expr.lowLevelTupleAssignCore? storageNames env lhsItems expr with
           | some coreStmt => some coreStmt
           | none =>
-              match externalTupleAssignmentCore? storageNames env externalCallKindEnv lhsItems expr with
+              match external with
               | some coreStmt => some coreStmt
               | none =>
                   match Stmt.argPositionHoist?
@@ -6015,11 +6026,12 @@ def Stmt.lowerCore? (internalFuel : Nat) (ctx? : Option StmtLoweringCtx)
                   match returnTys with
                   | [] => Stmt.toCore? storageNames fallback
                   | _ :: _ =>
-                      match
-                          returnValuesCoreWithReturnTys? storageNames env
-                            returnTys thenExpr,
-                          returnValuesCoreWithReturnTys? storageNames env
-                            returnTys elseExpr with
+                      let lowerBranch := fun branch =>
+                        (returnValuesCoreWithReturnTys? storageNames env returnTys branch).orElse
+                          (fun _ => Expr.externalCallReturnCoreWithKindEnv?
+                            (argEnvLower := Expr.externalCallArgEnvLower storageNames env)
+                            storageNames env externalCallKindEnv returnTys branch)
+                      match lowerBranch thenExpr, lowerBranch elseExpr with
                       | some thenCore, some elseCore =>
                           FunctionDecl.conditionUseCoreWithInternalCalls?
                             internalFuel storageRefEnv env externalCallKindEnv

@@ -8148,6 +8148,18 @@ def Expr.anfHoistableCallStorageReturn
 
 def anfHoistFuel : Nat := 100000
 
+private def Expr.anfReceiverIsCall : Expr → Bool
+  | .call (.typeName _) [.positional inner] => Expr.anfReceiverIsCall inner
+  | .call (.typeName _) _ => false
+  | .call .. | .callWithOptions .. => true
+  | _ => false
+
+private def anfPreludeTypeEnv (env : TypeEnv) (prelude : List Stmt) : TypeEnv :=
+  prelude.foldl (fun localEnv stmt =>
+    match stmt with
+    | .varDecl bindings _ => VarBindings.extendTypeEnv localEnv bindings
+    | _ => localEnv) env
+
 mutual
 
 /-- Hoist every nested single-return call out of `e`, returning
@@ -8254,8 +8266,14 @@ def Expr.anfHoist
           if apre.isEmpty && bpre.isEmpty then
             (c3, cpre, Expr.ternary cond' a' b')
           else
-            match Expr.abiTyWithInternalFunctionsEnv?
-                functions freeFunctions env e with
+            let resultTy :=
+              (Expr.abiTyWithInternalFunctionsEnv? functions freeFunctions env e).orElse fun _ => do
+                let thenTy ← Expr.abiTyWithInternalFunctionsEnv?
+                  functions freeFunctions (anfPreludeTypeEnv env apre) a'
+                let elseTy ← Expr.abiTyWithInternalFunctionsEnv?
+                  functions freeFunctions (anfPreludeTypeEnv env bpre) b'
+                Ty.commonImplicit? thenTy elseTy
+            match resultTy with
             | some ty =>
                 let t := anfHoistName c3
                 let decl := Stmt.varDecl
@@ -8292,9 +8310,7 @@ def Expr.anfHoist
           let (cTarget, targetPre, callee') :=
             match callee with
             | Expr.member receiver _ =>
-                if (Expr.anfHoistableCallTy? functions freeFunctions env
-                    externalCallKindEnv storageNames receiver).isSome then
-                  rec1 c callee
+                if Expr.anfReceiverIsCall receiver then rec1 c callee
                 else (c, [], callee)
             | _ => (c, [], callee)
           -- solc's legacy codegen evaluates addmod/mulmod arguments from the
@@ -8333,8 +8349,16 @@ def Expr.anfHoist
                 else
                   recArgs cTarget args
             | _, _ => recArgs cTarget args
-          match Expr.anfHoistableCallTy? functions freeFunctions env
-              externalCallKindEnv storageNames (Expr.call callee args) with
+          let pre := targetPre ++ apre
+          let call := Expr.call callee' args'
+          let resultTy :=
+            (Expr.anfHoistableCallTy? functions freeFunctions env
+              externalCallKindEnv storageNames (Expr.call callee args)).orElse fun _ =>
+                if pre.isEmpty then none else
+                  let callEnv := anfPreludeTypeEnv env pre
+                  Expr.anfHoistableCallTy? functions freeFunctions callEnv
+                    externalCallKindEnv storageNames (Expr.annotateAbi callEnv call)
+          match resultTy with
           | some retTy =>
               let t := anfHoistName cArgs
               -- R3 (#188): a storage-pointer return hoists to a STORAGE temp.
@@ -8347,10 +8371,10 @@ def Expr.anfHoist
               let decl := Stmt.varDecl
                 [{ name := some t, ty := some (Ty.anfTempTy retTy),
                    location := location }]
-                (some (Expr.call callee' args'))
-              (cArgs + 1, targetPre ++ apre ++ [decl], Expr.ident t)
+                (some call)
+              (cArgs + 1, pre ++ [decl], Expr.ident t)
           | none =>
-              (cArgs, targetPre ++ apre, Expr.call callee' args')
+              (cArgs, pre, call)
       | Expr.callWithOptions callee opts args =>
           match Expr.anfHoistableCallTy? functions freeFunctions env
               externalCallKindEnv storageNames

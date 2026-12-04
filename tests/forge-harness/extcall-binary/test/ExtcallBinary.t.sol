@@ -53,7 +53,26 @@ contract ExtcallBinaryForgeTest {
         require(a == 3 && b == 6, "tuple assign");
     }
 
+    function testTupleAssignConditional() public view {
+        (uint256 a, uint256 b) = target.tupleAssignConditional(true);
+        require(a == 3 && b == 6, "first tuple branch");
+        (a, b) = target.tupleAssignConditional(false);
+        require(a == 9 && b == 12, "second tuple branch");
+    }
+
     function testReceiverBeforeArgument() public {
         require(target.receiverBeforeArgument() == 12, "receiver order");
+    }
+
+    function testCastReceiverBeforeArgument() public {
+        require(target.castReceiverBeforeArgument() == 12, "cast receiver order");
+    }
+
+    function testReturnConditionalSkipsExternalCall() public view {
+        require(target.returnConditional(true, true) == 0, "return skip");
+    }
+
+    function testReturnConditionalCallsExternalFunction() public view {
+        require(target.returnConditional(false, false) == 3, "return call");
     }
 }

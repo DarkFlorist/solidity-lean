@@ -1703,9 +1703,29 @@
       "expect": "true"
      },
      {
+      "label": "conditionalTupleAssignmentReturns",
+      "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"tupleAssignConditional\") SolidCore.Solidity.Source.State.empty [.word 0] with | .ok (.returned _ [.word 9, .word 12]) => true | _ => false)",
+      "expect": "true"
+     },
+     {
       "label": "chainedReceiverPrecedesArgument",
       "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"receiverBeforeArgument\") SolidCore.Solidity.Source.State.empty [] with | .ok (.returned _ [.word 12]) => true | _ => false)",
       "expect": "true"
+     },
+     {
+      "label": "castReceiverPrecedesArgument",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"castReceiverBeforeArgument\" SolidCore.Solidity.Source.State.empty [] 12",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "conditionalReturnSkipsExternalCall",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"returnConditional\" SolidCore.Solidity.Source.State.empty [.word 1, .word 1] 0",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "conditionalReturnUsesExternalCall",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"returnConditional\" SolidCore.Solidity.Source.State.empty [.word 0, .word 0] 3",
+      "expect": "Except.ok true"
      }
     ]
    }

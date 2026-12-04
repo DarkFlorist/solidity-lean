@@ -108,6 +108,12 @@ contract ExtcallBinaryHarnessTarget {
         (a, b) = this.tupleValues(tupleInputs());
     }
 
+    function tupleAssignConditional(bool first) external view returns (uint256 a, uint256 b) {
+        uint256[3] memory left = [uint256(1), 2, 3];
+        uint256[3] memory right = [uint256(4), 5, 6];
+        (a, b) = first ? this.tupleValues(left) : this.tupleValues(right);
+    }
+
     function receiver() external returns (ExtcallBinaryHarnessTarget) {
         order = order * 10 + 1;
         return this;
@@ -125,5 +131,19 @@ contract ExtcallBinaryHarnessTarget {
     function receiverBeforeArgument() external returns (uint256) {
         order = 0;
         return this.receiver().identity(argument());
+    }
+
+    function castReceiverBeforeArgument() external returns (uint256) {
+        order = 0;
+        return ExtcallBinaryHarnessTarget(address(this.receiver())).identity(argument());
+    }
+
+    function checkedValue(bool fail) external pure returns (uint256) {
+        require(!fail, "external call failed");
+        return 3;
+    }
+
+    function returnConditional(bool skip, bool fail) external view returns (uint256) {
+        return skip ? 0 : this.checkedValue(fail);
     }
 }
