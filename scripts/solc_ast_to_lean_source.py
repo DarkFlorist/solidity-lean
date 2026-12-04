@@ -40,6 +40,12 @@ FUNCTION_PARAM_COUNT_BY_ID: dict[int, int] = {}
 # to an ordinary internal call of that operator function.
 FUNCTION_NAME_BY_ID: dict[int, str] = {}
 YUL_WORD_BINDINGS_BY_ID: dict[int, str] = {}
+# Linker names affect references and Lean declaration keys. The compiler AST
+# keeps the original declaration names and IDs.
+CONTRACT_NAMES_BY_ID: dict[int, str] = {}
+TYPE_PATHS_BY_ID: dict[int, tuple[str, str]] = {}
+SOURCE_NAMESPACE_IDS: set[int] = set()
+TOP_LEVEL_IDS: set[int] = set()
 
 
 SUPPORTED_NODE_TYPES: set[str] = {'Assignment', 'ArrayTypeName', 'BinaryOperation', 'Block', 'Break', 'Conditional', 'Continue', 'ContractDefinition', 'DoWhileStatement', 'ElementaryTypeName', 'ElementaryTypeNameExpression', 'EmitStatement', 'EnumDefinition', 'EnumValue', 'ErrorDefinition', 'EventDefinition', 'ExpressionStatement', 'ForStatement', 'FunctionCall', 'FunctionCallOptions', 'FunctionDefinition', 'FunctionTypeName', 'Identifier', 'IdentifierPath', 'IfStatement', 'IndexAccess', 'IndexRangeAccess', 'InheritanceSpecifier', 'Literal', 'Mapping', 'MemberAccess', 'ModifierDefinition', 'ModifierInvocation', 'NewExpression', 'OverrideSpecifier', 'ParameterList', 'PlaceholderStatement', 'PragmaDirective', 'Return', 'RevertStatement', 'SourceUnit', 'StructDefinition', 'TupleExpression', 'TryCatchClause', 'TryStatement', 'UncheckedBlock', 'UnaryOperation', 'UserDefinedTypeName', 'UserDefinedValueTypeDefinition', 'UsingForDirective', 'VariableDeclaration', 'VariableDeclarationStatement', 'WhileStatement'}
@@ -135,44 +141,34 @@ def path_from_name(name: str) -> str:
 
 
 def path_from_node(node: dict[str, Any]) -> str:
-    node_type = node.get("nodeType")
-    if node_type == "Identifier":
-        name = node.get("name")
-        if not isinstance(name, str):
-            fail("Identifier path missing name")
-        return path_from_name(name)
-    if node_type in ("IdentifierPath", "UserDefinedTypeName"):
-        name = node.get("name") or node.get("pathNode", {}).get("name")
-        if not isinstance(name, str):
-            fail(f"{node_type} missing name")
-        return path_from_segments(name.split("."))
-    if node_type == "MemberAccess":
-        expression = node.get("expression")
-        member = node.get("memberName")
-        if not isinstance(expression, dict) or not isinstance(member, str):
-            fail("MemberAccess path missing expression or memberName")
-        base = node_path_segments(expression)
-        return path_from_segments([*base, member])
-    fail(f"unsupported path node {node_type!r}")
+    return path_from_segments(node_path_segments(node))
 
 
 def node_path_segments(node: dict[str, Any]) -> list[str]:
+    path_node = node.get("pathNode", {})
+    ref = node.get("referencedDeclaration", path_node.get("referencedDeclaration"))
+    if ref in CONTRACT_NAMES_BY_ID:
+        return [CONTRACT_NAMES_BY_ID[ref]]
+    if ref in SOURCE_NAMESPACE_IDS:
+        fail("unsupported source-unit member access")
     node_type = node.get("nodeType")
-    if node_type == "Identifier":
-        name = node.get("name")
-        if not isinstance(name, str):
-            fail("Identifier path missing name")
-        return [name]
-    if node_type in ("IdentifierPath", "UserDefinedTypeName"):
-        name = node.get("name") or node.get("pathNode", {}).get("name")
+    if node_type in ("Identifier", "IdentifierPath", "UserDefinedTypeName"):
+        name = node.get("name") or path_node.get("name")
         if not isinstance(name, str):
             fail(f"{node_type} missing name")
+        path = TYPE_PATHS_BY_ID.get(ref)
+        if path is not None and ("." in name or path[0].startswith("#source:")):
+            return list(path)
+        if "." in name and ref in TOP_LEVEL_IDS:
+            fail(f"unsupported qualified reference to non-contract declaration {name!r}")
         return name.split(".")
     if node_type == "MemberAccess":
         expression = node.get("expression")
         member = node.get("memberName")
         if not isinstance(expression, dict) or not isinstance(member, str):
             fail("MemberAccess path missing expression or memberName")
+        if ref in TYPE_PATHS_BY_ID:
+            return list(TYPE_PATHS_BY_ID[ref])
         return [*node_path_segments(expression), member]
     fail(f"unsupported path node {node_type!r}")
 
@@ -551,6 +547,19 @@ def ast_objects(value: Any):
             yield from ast_objects(child)
 
 
+class LinkedSourceUnit(dict[str, Any]):
+    """Original declaration nodes plus the linker names used by Lean."""
+
+    def __init__(
+        self, root: dict[str, Any], nodes: list[dict[str, Any]], selected_id: int,
+        contract_names: dict[int, str], source_namespace_ids: set[int],
+    ):
+        super().__init__(root, nodes=nodes)
+        self.selected_id = selected_id
+        self.contract_names = contract_names
+        self.source_namespace_ids = source_namespace_ids
+
+
 class AnalyzedSourceGraph:
     """Resolve declaration dependencies before rendering the existing Lean AST."""
 
@@ -559,6 +568,13 @@ class AnalyzedSourceGraph:
         if not isinstance(sources, dict) or not sources:
             fail("solc output did not contain any sources")
         self.units = {name: source_ast(output, name) for name in sorted(sources)}
+        self.source_namespace_ids = {ast["id"] for ast in self.units.values()}
+        self.source_namespace_ids.update(
+            node["id"]
+            for ast in self.units.values()
+            for node in ast["nodes"]
+            if node["nodeType"] == "ImportDirective" and node.get("unitAlias")
+        )
         self.declarations = {}
         self.owners = {}
         self.references = {}
@@ -592,6 +608,8 @@ class AnalyzedSourceGraph:
                 continue
             used.add(identity)
             for reference in sorted(self.references[identity]):
+                if reference in self.source_namespace_ids:
+                    continue
                 owner = self.owners.get(reference)
                 if owner is None:
                     name, node = self.declarations[identity]
@@ -600,16 +618,17 @@ class AnalyzedSourceGraph:
 
         used_sources = {self.declarations[identity][0] for identity in used}
         nodes = []
-        names = {}
+        names: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         for name in sorted(used_sources):
             for node in self.units[name]["nodes"]:
                 kind = node["nodeType"]
                 if kind == "ImportDirective":
-                    if node.get("unitAlias") or any(
-                        alias.get("local") not in (None, alias["foreign"]["name"])
-                        for alias in node.get("symbolAliases", [])
-                    ):
-                        fail(f"{name}: aliased imports require source-unit scopes")
+                    for alias in node.get("symbolAliases", []):
+                        foreign = alias["foreign"]
+                        ref = foreign.get("referencedDeclaration")
+                        if alias.get("local") not in (None, foreign["name"]) and ref in used:
+                            if self.declarations[ref][1]["nodeType"] != "ContractDefinition":
+                                fail(f"{name}: alias of a non-contract declaration requires source-unit scopes")
                     continue
                 if kind == "UsingForDirective":
                     fail(f"{name}: source-unit using directives require source-unit scopes")
@@ -619,13 +638,24 @@ class AnalyzedSourceGraph:
                 elif node["id"] not in used:
                     continue
                 else:
-                    declaration_name = node["name"]
-                    previous = names.get(declaration_name)
-                    if previous is not None and previous != name:
-                        fail(f"ambiguous declaration {declaration_name!r} in {previous} and {name}")
-                    names[declaration_name] = name
+                    names.setdefault(node["name"], []).append((name, node))
                 nodes.append(node)
-        return {**root, "nodes": nodes}
+
+        contract_names = {}
+        for declaration_name, group in names.items():
+            ambiguous = len({name for name, _ in group}) > 1
+            # Interfaces have no deployable identity. Other declarations can
+            # carry names into execution and need separately scoped keys.
+            if ambiguous and any(node.get("contractKind") != "interface" for _, node in group):
+                locations = ", ".join(sorted({name for name, _ in group}))
+                fail(f"ambiguous declaration {declaration_name!r} in {locations}")
+            for name, node in group:
+                if node["nodeType"] == "ContractDefinition":
+                    if ambiguous and node["id"] != selected["id"]:
+                        contract_names[node["id"]] = f"#source:{name}:{declaration_name}"
+                    else:
+                        contract_names[node["id"]] = declaration_name
+        return LinkedSourceUnit(root, nodes, selected["id"], contract_names, self.source_namespace_ids)
 
 
 def check_direct_import(code: str, contract: str, concrete: bool) -> dict[str, str]:
@@ -851,10 +881,7 @@ def type_from_node(node: dict[str, Any]) -> str:
             name = "address payable"
         return type_from_name(name)
     if node_type == "UserDefinedTypeName":
-        path = node.get("pathNode", {}).get("name") or node.get("name")
-        if not isinstance(path, str):
-            fail("UserDefinedTypeName missing name")
-        return f"Ty.user ({path_from_segments(path.split('.'))})"
+        return f"Ty.user ({path_from_node(node)})"
     if node_type == "Mapping":
         key_type = node.get("keyType")
         value_type = node.get("valueType")
@@ -903,13 +930,8 @@ def type_from_expression_node(node: dict[str, Any]) -> str:
         if not isinstance(type_name, dict):
             fail("ElementaryTypeNameExpression missing typeName")
         return type_from_node(type_name)
-    if node_type == "Identifier":
-        name = node.get("name")
-        if not isinstance(name, str):
-            fail("type Identifier missing name")
-        return f"Ty.user ({path_from_name(name)})"
-    if node_type == "MemberAccess":
-        return f"Ty.user ({path_from_segments(node_path_segments(node))})"
+    if node_type in ("Identifier", "MemberAccess"):
+        return f"Ty.user ({path_from_node(node)})"
     if node_type == "IndexAccess" and is_type_expression_node(node):
         base = node.get("baseExpression")
         index = node.get("indexExpression")
@@ -1291,8 +1313,11 @@ def expr_from_node(node: dict[str, Any]) -> str:
             fail("Identifier missing name")
         if name == "super":
             return f"Expr.ident {lean_string(name)}"
+        if node.get("referencedDeclaration") in SOURCE_NAMESPACE_IDS:
+            fail(f"unsupported source-unit member access through {name!r}")
         if is_type_expression_node(node):
-            return f"Expr.typeName (Ty.user ({path_from_name(name)}))"
+            return f"Expr.typeName ({type_from_expression_node(node)})"
+        name = CONTRACT_NAMES_BY_ID.get(node.get("referencedDeclaration"), name)
         return f"Expr.ident {lean_string(name)}"
     if node_type == "Literal":
         kind = node.get("kind")
@@ -2354,7 +2379,7 @@ def contract_kind(value: str) -> str:
 
 
 def render_contract(contract: dict[str, Any]) -> str:
-    name = contract.get("name")
+    name = CONTRACT_NAMES_BY_ID.get(contract.get("id"), contract.get("name"))
     if not isinstance(name, str):
         fail("ContractDefinition missing name")
     nodes = contract.get("nodes", [])
@@ -2461,6 +2486,20 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
     global FUNCTION_PARAM_COUNT_BY_ID
     global FUNCTION_NAME_BY_ID
     global YUL_WORD_BINDINGS_BY_ID
+    global CONTRACT_NAMES_BY_ID
+    global TYPE_PATHS_BY_ID
+    global SOURCE_NAMESPACE_IDS
+    global TOP_LEVEL_IDS
+    CONTRACT_NAMES_BY_ID = ast.contract_names if isinstance(ast, LinkedSourceUnit) else {}
+    SOURCE_NAMESPACE_IDS = ast.source_namespace_ids if isinstance(ast, LinkedSourceUnit) else set()
+    TOP_LEVEL_IDS = {node["id"] for node in ast["nodes"]} if isinstance(ast, LinkedSourceUnit) else set()
+    TYPE_PATHS_BY_ID = {
+        node["id"]: (CONTRACT_NAMES_BY_ID[contract["id"]], node["name"])
+        for contract in contract_definitions(ast)
+        if contract.get("id") in CONTRACT_NAMES_BY_ID
+        for node in contract["nodes"]
+        if node["nodeType"] in {"StructDefinition", "EnumDefinition", "UserDefinedValueTypeDefinition"}
+    }
     FUNCTION_PARAM_COUNT_BY_ID = collect_function_param_counts(ast)
     FUNCTION_NAME_BY_ID = collect_function_names_by_id(ast)
     YUL_WORD_BINDINGS_BY_ID = {
@@ -2471,8 +2510,13 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
         and not node.get("stateVariable")
     }
     guard_no_unsupported_nodes(ast)
-    contract = find_contract(ast, contract_name)
     contracts = contract_definitions(ast)
+    if isinstance(ast, LinkedSourceUnit):
+        contract = next(item for item in contracts if item["id"] == ast.selected_id)
+        if contract["name"] != contract_name:
+            fail(f"linked source unit was selected for {contract['name']!r}, not {contract_name!r}")
+    else:
+        contract = find_contract(ast, contract_name)
     segments = namespace_segments(namespace)
     lines = []
     if not body_only:

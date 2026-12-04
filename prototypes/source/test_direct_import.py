@@ -55,19 +55,28 @@ class DirectImportTests(unittest.TestCase):
         with self.assertRaisesRegex(importer.ImportError, "missing from analyzed sources"):
             graph.for_contract("App.sol", "App")
 
-    def test_rejects_rebinding_an_import_alias(self):
+    def test_resolves_named_and_source_unit_aliases(self):
         sources = {
             **self.sources,
             "App.sol": self.sources["App.sol"]
             .replace("{Base}", "{Base as Parent}")
-            .replace("is Base", "is Parent"),
+            .replace("is Base", "is Parent")
+            .replace(
+                "contract App is Parent {}",
+                'import * as T from "./Token.sol"; contract App is Parent {'
+                'function v() external pure returns (T.Token) {return T.Token(address(0));}}',
+            ),
         }
         output = compile_solc(self.compiler, sources, {"*": {"": ["ast"]}})
         graph = importer.AnalyzedSourceGraph(output)
-        with self.assertRaisesRegex(importer.ImportError, "aliased imports"):
-            graph.for_contract("App.sol", "App")
+        ast = graph.for_contract("App.sol", "App")
+        lean = importer.render_module(ast, "App.sol", "App", "DirectImport", True)
+        self.assertIn('base := { segments := ["Base"] }', lean)
+        self.assertIn('Ty.user ({ segments := ["Token"] })', lean)
+        self.assertNotIn('"Parent"', lean)
+        self.assertNotIn('"T"', lean)
 
-    def test_rejects_same_named_declarations_from_distinct_units(self):
+    def test_keeps_same_named_interfaces_distinct(self):
         sources = {
             **self.sources,
             "App.sol": self.sources["App.sol"].replace(
@@ -87,8 +96,12 @@ class DirectImportTests(unittest.TestCase):
         }
         output = compile_solc(self.compiler, sources, {"*": {"": ["ast"]}})
         graph = importer.AnalyzedSourceGraph(output)
-        with self.assertRaisesRegex(importer.ImportError, "ambiguous declaration 'Token'"):
-            graph.for_contract("App.sol", "App")
+        ast = graph.for_contract("App.sol", "App")
+        lean = importer.render_module(ast, "App.sol", "App", "DirectImport", True)
+        for unit in ("Token.sol", "OtherToken.sol"):
+            self.assertIn(f'name := "#source:{unit}:Token"', lean)
+            self.assertIn(f'Ty.user ({{ segments := ["#source:{unit}:Token"] }})', lean)
+        self.assertNotIn('Ty.user ({ segments := ["Token"] })', lean)
 
     def test_imports_yul_word_bindings_without_solidity_rewrites(self):
         source = """
