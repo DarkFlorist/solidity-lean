@@ -66,3 +66,26 @@ class DirectImportTests(unittest.TestCase):
         graph = importer.AnalyzedSourceGraph(output)
         with self.assertRaisesRegex(importer.ImportError, "aliased imports"):
             graph.for_contract("App.sol", "App")
+
+    def test_rejects_same_named_declarations_from_distinct_units(self):
+        sources = {
+            **self.sources,
+            "App.sol": self.sources["App.sol"].replace(
+                "contract App is Base {}",
+                'import {Peer} from "./Peer.sol"; contract App is Base, Peer {}',
+            ),
+            "Peer.sol": '''
+                pragma solidity ^0.8.28;
+                import {Token} from "./OtherToken.sol";
+                contract Peer {
+                    function alternate() external pure returns (Token) {
+                        return Token(address(0));
+                    }
+                }
+            ''',
+            "OtherToken.sol": 'pragma solidity ^0.8.28; interface Token {}',
+        }
+        output = compile_solc(self.compiler, sources, {"*": {"": ["ast"]}})
+        graph = importer.AnalyzedSourceGraph(output)
+        with self.assertRaisesRegex(importer.ImportError, "ambiguous declaration 'Token'"):
+            graph.for_contract("App.sol", "App")

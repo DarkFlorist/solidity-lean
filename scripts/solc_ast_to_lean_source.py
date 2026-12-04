@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any, Sequence
 
 
@@ -615,7 +616,49 @@ class AnalyzedSourceGraph:
         return {**root, "nodes": nodes}
 
 
-def audit_direct_import(output: dict[str, Any], analyzed_solc_028: bool) -> list[dict[str, Any]]:
+def check_direct_import(code: str, contract: str, concrete: bool) -> dict[str, str]:
+    constructor_result = (
+        'if (model.program.constructorFunctionFor? model.decl).isSome then '
+        '"constructor-checked" else "constructor-missing"'
+        if concrete else '"checked"'
+    )
+    check = f'''
+open SolidCore.Solidity in
+#eval IO.println <| match TypeCheck.TypecheckedInput.checkedSourceUnit
+    SolidCore.Solidity.DirectImportAudit.importedSourceUnit with
+  | .error e => "typecheck: " ++ reprStr e
+  | .ok _ =>
+    match TypeCheck.CheckedInput.contract
+        SolidCore.Solidity.DirectImportAudit.importedSourceUnit {lean_string(contract)} with
+    | .error e => "executable: " ++ reprStr e
+    | .ok model => {constructor_result}
+'''
+    with tempfile.TemporaryDirectory(prefix="solidcore-direct-import-") as directory:
+        module = Path(directory) / "DirectImport.lean"
+        module.write_text("import SolidCore.Solidity.Checked\n" + code + check, encoding="utf-8")
+        result = subprocess.run(
+            ["lake", "env", "lean", str(module)],
+            cwd=Path(__file__).resolve().parents[1],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+    output = result.stdout.strip()
+    if result.returncode:
+        return {"stage": "lean", "error": output}
+    for line in output.splitlines():
+        if line in {"checked", "constructor-checked", "constructor-missing"}:
+            return {"stage": line}
+        stage, _, diagnostic = line.partition(": ")
+        if stage in {"typecheck", "executable"}:
+            return {"stage": stage, "error": diagnostic}
+    return {"stage": "lean", "error": f"unexpected Lean output: {output}"}
+
+
+def audit_direct_import(
+    output: dict[str, Any], analyzed_solc_028: bool, *, check: bool = False,
+) -> list[dict[str, Any]]:
     """Try rendering each declaration and its original AST dependencies."""
     graph = AnalyzedSourceGraph(output)
     rows = []
@@ -631,7 +674,7 @@ def audit_direct_import(output: dict[str, Any], analyzed_solc_028: bool) -> list
                 "abstract": declaration.get("abstract", False),
             }
             try:
-                render_module(
+                code = render_module(
                     graph.for_contract(name, contract), name, contract,
                     "SolidCore.Solidity.DirectImportAudit", True,
                     analyzed_solc_028=analyzed_solc_028,
@@ -639,7 +682,11 @@ def audit_direct_import(output: dict[str, Any], analyzed_solc_028: bool) -> list
             except ImportError as exc:
                 row.update(stage="import", error=str(exc))
             else:
-                row.update(stage="rendered")
+                if check:
+                    concrete = row["kind"] == "contract" and not row["abstract"]
+                    row.update(check_direct_import(code, contract, concrete))
+                else:
+                    row.update(stage="rendered")
             rows.append(row)
     return rows
 
@@ -2360,6 +2407,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="report renderer results for every declaration in solc standard JSON output",
     )
+    parser.add_argument(
+        "--check-direct-import",
+        action="store_true",
+        help="run Lean for declarations rendered by --audit-direct-import",
+    )
     parser.add_argument("--analyzed-solc-028", action="store_true")
     parser.add_argument(
         "--namespace",
@@ -2385,11 +2437,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         pass
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.check_direct_import and not args.audit_direct_import:
+        parser.error("--check-direct-import requires --audit-direct-import")
     try:
         source = args.source.resolve()
         if args.audit_direct_import:
+            if args.check_direct_import:
+                resolve_executable("lake")
             output = read_standard_json_output(source)
-            print(json.dumps(audit_direct_import(output, args.analyzed_solc_028), indent=2))
+            print(json.dumps(audit_direct_import(
+                output, args.analyzed_solc_028, check=args.check_direct_import,
+            ), indent=2))
             return 0
         if args.source_unit is not None:
             source_name = args.source_unit
