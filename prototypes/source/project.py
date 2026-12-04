@@ -489,6 +489,20 @@ def capture_view_reads(
         setup, result = lazy_boolean(expr, left_reads, left, right_reads, right)
         statements.extend(setup)
         return result
+    if (
+        kind == 'BinaryOperation'
+        and not expr.get('function')
+        and expr.get('operator') in ('==', '!=', '<', '<=', '>', '>=')
+    ):
+        setup, value = bind_condition(expr, units)
+        if not setup:
+            return None
+        statements.extend(setup)
+        # bind_condition may retain checked arithmetic in the comparison.
+        # Finish it now, rather than after capturing a later call argument.
+        return bind_scalar_read(
+            value, n('ElementaryTypeName', name='bool'), statements
+        )
     if kind == 'IndexAccess':
         base = expr.get('baseExpression', {})
         key = expr.get('indexExpression') or {}
@@ -1063,10 +1077,23 @@ def sequence_call_inputs(outer, units):
             sole_argument=sole or stable_scalar_siblings,
             stable_siblings=stable,
         )
+        # Materialize checked arithmetic at its argument position, including
+        # calls whose other arguments are storage references. Waiting until
+        # after the invocation would lose overflow and external-call ordering.
         if (
             not value
-            and len(outer['arguments']) == 1
-            and reads
+            and (
+                reads
+                or any(
+                    v.get('kind') == 'functionCall'
+                    and v.get('expression', {})
+                    .get('typeDescriptions', {})
+                    .get('typeIdentifier', '')
+                    .startswith(('t_function_external', 't_function_internal'))
+                    for sibling in outer['arguments']
+                    for v in walk(sibling)
+                )
+            )
             and arg.get('nodeType') == 'BinaryOperation'
             and all(
                 not v.get('function')
