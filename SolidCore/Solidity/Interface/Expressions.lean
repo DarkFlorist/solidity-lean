@@ -2200,6 +2200,17 @@ def Expr.annotateAbiFuel : Nat -> TypeEnv -> Expr -> Expr
   | 0, _, expr => expr
   | fuel + 1, env, expr =>
       let annotate := Expr.annotateAbiFuel fuel env
+      let annotateCallTarget := fun target =>
+        let annotated := annotate target
+        match annotated with
+        | Expr.index .. =>
+            -- Struct fields resolve to ordinal indexes. Preserve the contract
+            -- type of the loaded receiver for external call lookup.
+            match Expr.abiTyWithEnv? env annotated with
+            | some ty@(Ty.user _) =>
+                Expr.call (Expr.typeName ty) [Arg.positional annotated]
+            | _ => annotated
+        | _ => annotated
       let annotateArg : Arg -> Arg
         | Arg.positional argExpr => Arg.positional (annotate argExpr)
         | Arg.named name argExpr => Arg.named name (annotate argExpr)
@@ -2368,10 +2379,10 @@ def Expr.annotateAbiFuel : Nat -> TypeEnv -> Expr -> Expr
           Expr.callWithOptions (Expr.newExpr ty [])
             (options.map annotateOption) (args.map annotateAbiArg)
       | Expr.call (Expr.member target name) args =>
-          Expr.call (Expr.member (annotate target) name)
+          Expr.call (Expr.member (annotateCallTarget target) name)
             (args.map annotateAbiArg)
       | Expr.callWithOptions (Expr.member target name) options args =>
-          Expr.callWithOptions (Expr.member (annotate target) name)
+          Expr.callWithOptions (Expr.member (annotateCallTarget target) name)
             (options.map annotateOption) (args.map annotateAbiArg)
       | Expr.call (Expr.typeName ty) [Arg.positional argExpr] =>
           let annotated := annotate argExpr
@@ -8306,6 +8317,18 @@ def Expr.anfHoist
       | Expr.call callee args =>
           let args := Expr.reorderNamedInternalCallArgs functions freeFunctions
             env callee args
+          let storageParams :=
+            match callee with
+            | Expr.ident name =>
+                if args.all (fun arg => match arg with | .positional _ => true | _ => false) then
+                  let resolved :=
+                    (FunctionDecl.findInternalCalleeWithArgs? functions env name args).orElse
+                      (fun _ => FunctionDecl.findInternalCalleeWithArgs? freeFunctions env name args)
+                  match resolved with
+                  | some (fn, _) => fn.params.map (fun p => p.location == some DataLocation.storage)
+                  | none => []
+                else []
+            | _ => []
           -- Evaluate a call-valued receiver before evaluating the arguments.
           let (cTarget, targetPre, callee') :=
             match callee with
@@ -8347,8 +8370,8 @@ def Expr.anfHoist
                   , pm ++ mpre ++ pb ++ bpre ++ pa
                   , [Arg.positional a', Arg.positional b'', Arg.positional m''] )
                 else
-                  recArgs cTarget args
-            | _, _ => recArgs cTarget args
+                  recArgs cTarget storageParams args
+            | _, _ => recArgs cTarget storageParams args
           let pre := targetPre ++ apre
           let call := Expr.call callee' args'
           let resultTy :=
@@ -8380,7 +8403,7 @@ def Expr.anfHoist
               externalCallKindEnv storageNames
               (Expr.callWithOptions callee opts args) with
           | some retTy =>
-              let (c1, apre, args') := recArgs c args
+              let (c1, apre, args') := recArgs c [] args
               let t := anfHoistName c1
               let location :=
                 if Expr.anfHoistableCallStorageReturn
@@ -8395,20 +8418,20 @@ def Expr.anfHoist
                 (some (Expr.callWithOptions callee opts args'))
               (c1 + 1, apre ++ [decl], Expr.ident t)
           | none =>
-              let (c1, apre, args') := recArgs c args
+              let (c1, apre, args') := recArgs c [] args
               (c1, apre, Expr.callWithOptions callee opts args')
       | Expr.newExpr ty args =>
-          let (c1, apre, args') := recArgs c args
+          let (c1, apre, args') := recArgs c [] args
           (c1, apre, Expr.newExpr ty args')
 termination_by fuel _ _ => fuel
 
 def Args.anfHoist
     (functions freeFunctions : List FunctionDecl) (env : TypeEnv)
     (externalCallKindEnv : ExternalCallKindEnv) (storageNames : List Name) :
-    Nat -> Nat -> List Arg -> (Nat × List Stmt × List Arg)
-  | 0, c, args => (c, [], args)
-  | _, c, [] => (c, [], [])
-  | fuel + 1, c, arg :: rest =>
+    Nat -> Nat -> List Bool -> List Arg -> (Nat × List Stmt × List Arg)
+  | 0, c, _, args => (c, [], args)
+  | _, c, _, [] => (c, [], [])
+  | fuel + 1, c, storageParams, arg :: rest =>
       let (c1, p1, arg') :=
         match arg with
         | Arg.positional e =>
@@ -8420,7 +8443,7 @@ def Args.anfHoist
               externalCallKindEnv storageNames fuel c e
             (c', p, Arg.named n e')
       let (c2, p2, rest') := Args.anfHoist functions freeFunctions env
-        externalCallKindEnv storageNames fuel c1 rest
+        externalCallKindEnv storageNames fuel c1 (storageParams.drop 1) rest
       if p2.isEmpty then
         (c2, p1, arg' :: rest')
       else
@@ -8438,9 +8461,12 @@ def Args.anfHoist
             functions freeFunctions env argExpr with
         | some argTy =>
             let t := anfHoistName c2
+            let location :=
+              if storageParams.headD false then some DataLocation.storage
+              else Ty.anfHoistLocation? argTy
             let decl := Stmt.varDecl
               [{ name := some t, ty := some (Ty.anfTempTy argTy),
-                 location := Ty.anfHoistLocation? argTy }]
+                 location := location }]
               (some argExpr)
             (c2 + 1, p1 ++ [decl] ++ p2,
               Arg.withExpr (Expr.ident t) arg' :: rest')
@@ -8449,7 +8475,7 @@ def Args.anfHoist
             -- name a temp type; the downstream lowering will still fail closed
             -- rather than inventing an ill-typed binding.
             (c2, p1 ++ p2, arg' :: rest')
-termination_by fuel _ _ => fuel
+termination_by fuel _ _ _ => fuel
 
 def Exprs.anfHoist
     (functions freeFunctions : List FunctionDecl) (env : TypeEnv)

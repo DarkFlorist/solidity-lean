@@ -11656,6 +11656,11 @@
       "expect": "true"
      },
      {
+      "label": "importedNestedArgumentPreservesStorageReference",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.LibStorageReturnUse.importedSourceUnit \"LibStorageReturnUseHarness\" \"writeWithNestedArgument\" SolidCore.Solidity.Source.State.empty [.word 42] 86",
+      "expect": "Except.ok true"
+     },
+     {
       "label": "importedLibStorageReturnUseRoundtrip",
       "expr": "(do\n  let program <- SolidCore.Solidity.TypeCheck.CheckedInput.program SolidCore.Solidity.SolcAstImport.LibStorageReturnUse.importedSourceUnit\n  let r <- SolidCore.Solidity.TypeCheck.CheckedProgram.callContract 1000 program \"LibStorageReturnUseHarness\" (SolidCore.Solidity.Source.CallTarget.name \"writeReadStruct\") SolidCore.Solidity.Source.State.empty [SolidCore.Solidity.Source.Value.word 42]\n  match r with\n  | SolidCore.Solidity.Source.CallResult.returned _ [SolidCore.Solidity.Source.Value.word w] => Except.ok (SolidCore.Solidity.Source.wordEq w 42)\n  | _ => Except.ok false)",
       "expect": "Except.ok true"
