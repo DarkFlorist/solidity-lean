@@ -9,6 +9,11 @@ from muldiv import compile_solc, importer
 
 class DirectImportTests(unittest.TestCase):
     @classmethod
+    def compile_asts(cls, sources):
+        # The pinned compilers default to Cancun (0.8.28) and Osaka (0.8.35).
+        return compile_solc(cls.compiler, sources, {"*": {"": ["ast"]}}, evm_version=None)
+
+    @classmethod
     def setUpClass(cls):
         cls.compiler = os.environ.get("SOLC", "solc")
         cls.sources = {
@@ -34,7 +39,7 @@ class DirectImportTests(unittest.TestCase):
                 interface Token {}
             ''',
         }
-        cls.output = compile_solc(cls.compiler, cls.sources, {"*": {"": ["ast"]}})
+        cls.output = cls.compile_asts(cls.sources)
 
     def test_qualifies_struct_types_in_abi_decode(self):
         source = """
@@ -47,9 +52,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Decoder.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Decoder.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Decoder.sol", "Decoder")
         lean = importer.render_module(ast, "Decoder.sol", "Decoder", "DirectImport", True)
@@ -89,7 +92,7 @@ class DirectImportTests(unittest.TestCase):
                 'function v() external pure returns (T.Token) {return T.Token(address(0));}}',
             ),
         }
-        output = compile_solc(self.compiler, sources, {"*": {"": ["ast"]}})
+        output = self.compile_asts(sources)
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("App.sol", "App")
         lean = importer.render_module(ast, "App.sol", "App", "DirectImport", True)
@@ -116,7 +119,7 @@ class DirectImportTests(unittest.TestCase):
             ''',
             "OtherToken.sol": 'pragma solidity ^0.8.28; interface Token {}',
         }
-        output = compile_solc(self.compiler, sources, {"*": {"": ["ast"]}})
+        output = self.compile_asts(sources)
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("App.sol", "App")
         lean = importer.render_module(ast, "App.sol", "App", "DirectImport", True)
@@ -145,7 +148,7 @@ class DirectImportTests(unittest.TestCase):
                 function increase(uint256 n) pure returns (uint256) { return n + 1; }
             ''',
         }
-        output = compile_solc(self.compiler, sources, {"*": {"": ["ast"]}})
+        output = self.compile_asts(sources)
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("App.sol", "App")
         lean = importer.render_module(ast, "App.sol", "App", "DirectImport", True)
@@ -169,9 +172,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Words.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Words.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Words.sol", "Words")
         lean = importer.render_module(ast, "Words.sol", "Words", "DirectImport", True)
@@ -194,9 +195,7 @@ class DirectImportTests(unittest.TestCase):
         """
 
         def render(text):
-            output = compile_solc(
-                self.compiler, {"Panic.sol": text}, {"*": {"": ["ast"]}},
-            )
+            output = self.compile_asts({"Panic.sol": text})
             graph = importer.AnalyzedSourceGraph(output)
             ast = graph.for_contract("Panic.sol", "PanicFixture")
             return importer.render_module(ast, "Panic.sol", "PanicFixture", "DirectImport", True)
@@ -216,9 +215,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Memory.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Memory.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Memory.sol", "MemoryFixture")
         lean = importer.render_module(ast, "Memory.sol", "MemoryFixture", "DirectImport", True)
@@ -237,9 +234,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Memory.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Memory.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Memory.sol", "MemoryFixture")
         lean = importer.render_module(ast, "Memory.sol", "MemoryFixture", "DirectImport", True)
@@ -260,9 +255,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Call.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Call.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Call.sol", "CallFixture")
         lean = importer.render_module(ast, "Call.sol", "CallFixture", "DirectImport", True)
@@ -284,9 +277,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Context.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Context.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Context.sol", "ContextFixture")
         lean = importer.render_module(ast, "Context.sol", "ContextFixture", "DirectImport", True)
@@ -310,9 +301,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Forward.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Forward.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Forward.sol", "ForwardingFixture")
         lean = importer.render_module(ast, "Forward.sol", "ForwardingFixture", "DirectImport", True)
@@ -331,9 +320,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Carry.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Carry.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Carry.sol", "CarryFixture")
         lean = importer.render_module(ast, "Carry.sol", "CarryFixture", "DirectImport", True)
@@ -352,9 +339,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Log.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Log.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Log.sol", "LogFixture")
         lean = importer.render_module(ast, "Log.sol", "LogFixture", "DirectImport", True)
@@ -376,9 +361,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Clone.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Clone.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Clone.sol", "CloneFixture")
         lean = importer.render_module(ast, "Clone.sol", "CloneFixture", "DirectImport", True)
@@ -404,9 +387,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Slot.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Slot.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Slot.sol", "SlotFixture")
         lean = importer.render_module(ast, "Slot.sol", "SlotFixture", "DirectImport", True)
@@ -434,7 +415,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             """,
         }
-        output = compile_solc(self.compiler, sources, {"*": {"": ["ast"]}})
+        output = self.compile_asts(sources)
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Consumer.sol", "Consumer")
         lean = importer.render_module(ast, "Consumer.sol", "Consumer", "DirectImport", True)
@@ -452,9 +433,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Hash.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Hash.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Hash.sol", "HashFixture")
         lean = importer.render_module(ast, "Hash.sol", "HashFixture", "DirectImport", True)
@@ -476,9 +455,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Calldata.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Calldata.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Calldata.sol", "CalldataFixture")
         lean = importer.render_module(ast, "Calldata.sol", "CalldataFixture", "DirectImport", True)
@@ -500,9 +477,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Memory.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Memory.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Memory.sol", "MemoryFixture")
         lean = importer.render_module(ast, "Memory.sol", "MemoryFixture", "DirectImport", True)
@@ -528,9 +503,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Inherited.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Inherited.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Inherited.sol", "Consumer")
         lean = importer.render_module(ast, "Inherited.sol", "Consumer", "DirectImport", True)
@@ -553,9 +526,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Reference.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Reference.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Reference.sol", "ReferenceFixture")
         lean = importer.render_module(ast, "Reference.sol", "ReferenceFixture", "DirectImport", True)
@@ -580,9 +551,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Call.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Call.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Call.sol", "CallFixture")
         lean = importer.render_module(ast, "Call.sol", "CallFixture", "DirectImport", True)
@@ -605,9 +574,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Chunk.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Chunk.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Chunk.sol", "Chunk")
         lean = importer.render_module(ast, "Chunk.sol", "Chunk", "DirectImport", True)
@@ -630,9 +597,7 @@ class DirectImportTests(unittest.TestCase):
                 }
             }
         """
-        output = compile_solc(
-            self.compiler, {"Deploy.sol": source}, {"*": {"": ["ast"]}},
-        )
+        output = self.compile_asts({"Deploy.sol": source})
         graph = importer.AnalyzedSourceGraph(output)
         ast = graph.for_contract("Deploy.sol", "Deployer")
         lean = importer.render_module(ast, "Deploy.sol", "Deployer", "DirectImport", True)

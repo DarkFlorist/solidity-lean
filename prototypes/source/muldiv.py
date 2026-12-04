@@ -43,12 +43,13 @@ def compile_solc(compiler, sources, outputs, *, evm_version='osaka'):
         'sources': {k: {'content': v} for k, v in sources.items()},
         'settings': {
             'viaIR': True,
-            'evmVersion': evm_version,
             'optimizer': {'enabled': True, 'runs': 0},
             'metadata': {'appendCBOR': False, 'bytecodeHash': 'none'},
             'outputSelection': outputs,
         },
     }
+    if evm_version is not None:
+        config['settings']['evmVersion'] = evm_version
     result = json.loads(
         subprocess.check_output(
             [compiler, '--standard-json'], input=json.dumps(config), text=True
