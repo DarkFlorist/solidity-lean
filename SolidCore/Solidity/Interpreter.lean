@@ -96,6 +96,9 @@ inductive Ty where
   deriving Repr, BEq
 
 inductive AbiCleanup where
+  /-- A present, noncanonical calldata scalar. High-level accesses still fail
+      validation; assembly can read its original 256-bit head word. -/
+  | dirtyCalldataWord : Word -> AbiCleanup
   | none
   | uint : Nat -> AbiCleanup
   | int : Nat -> AbiCleanup
@@ -344,13 +347,33 @@ def listGet? {α : Type} : List α -> Nat -> Option α
   | head :: _, 0 => some head
   | _ :: rest, index + 1 => listGet? rest index
 
+inductive ExceptionalHalt where
+  | invalidOpcode
+  | outOfGas
+  deriving Repr, BEq
+
 inductive RevertData where
+  | exceptional : ExceptionalHalt -> RevertData
   | empty : RevertData
   | panic : Word -> RevertData
   | error : String -> RevertData
   | custom : String -> List Value -> RevertData
   | raw : List Byte -> RevertData
   deriving Repr
+
+/-- A source-import intrinsic for the exact scratch-memory encoding of
+    Panic(uint256) and byte-exact memory rethrows. Solidity identifiers exclude these markers. -/
+def RevertData.fromCustom (name : String) (values : List Value) : RevertData :=
+  match name, values with
+  | "#yul.invalid", [] => .exceptional .invalidOpcode
+  | "#yul.copyOutOfGas", [] => .exceptional .outOfGas
+  | "#yul.panic", [.word code] => .panic code
+  | "#yul.rethrow", [.bytes bytes] => if bytes.isEmpty then .empty else .raw bytes
+  | _, _ => .custom name values
+
+def RevertData.exhaustsGas : RevertData -> Bool
+  | .exceptional _ => true
+  | _ => false
 
 def RevertData.overflow : RevertData :=
   RevertData.panic 0x11
@@ -1077,6 +1100,8 @@ instance : Repr SolidCore.Solidity.Shared.OpenWorld :=
 
 structure State where
   storage : StorageMap
+  -- Explicit deployment bytes returned by source-level constructor assembly.
+  constructorOutput? : Option (List Byte) := none
   transient : StorageMap := {}
   immutables : ImmutableMap := {}
   selfdestructs : List (Word × Word) := []
@@ -1246,7 +1271,17 @@ structure Runtime where
   memory : MemoryMap := {}
   nextMemory : Nat := 0
   nextMemoryByte : Nat := 0x80
+  /-- Bytes in the current EVM frame's 0x00..0x3f scratch area. Missing
+      trailing bytes are zero. Internal calls share this frame. -/
+  scratch : List Byte := []
   deriving Repr
+
+def Runtime.loadScratchWord (runtime : Runtime) (offset : Nat) : Word :=
+  bytesToWordBE (bytesPrefixRightPadded 32 (runtime.scratch.drop offset))
+
+def Runtime.writeScratch (runtime : Runtime) (offset : Nat) (bytes : List Byte) : Runtime :=
+  let before := bytesPrefixRightPadded offset runtime.scratch
+  { runtime with scratch := before ++ bytes ++ runtime.scratch.drop (offset + bytes.length) }
 
 def Runtime.ofState (state : State) : Runtime :=
   { state, locals := [[]] }
@@ -2773,6 +2808,10 @@ def decodeCreationInitCode? (initCode : ByteArray) :
           | none => none
           | some name => some (name, bytes.drop (32 + len))
 
+/-- Reserved names produced only by the inline-Yul importer. -/
+def isRawCreateName (name : String) : Bool :=
+  name == "#yul.create" || name == "#yul.createBubble"
+
 /-- Build a shared `CreateRequest` from the interpreter's creation params.
     `kind` is `.create2` iff a salt is present; identity is carried entirely in
     the name-encoded `initCode`. -/
@@ -2783,7 +2822,7 @@ def buildCreateRequest (context : Context) (name : String) (args : List Byte)
             else EvmCompiler.Simulation.CreateKind.create
     creator := wordToAddress context.self
     value := wordToU256 value
-    initCode := creationInitCode name args
+    initCode := if isRawCreateName name then bytesToByteArray args else creationInitCode name args
     salt := salt?.map wordToU256
     permission := true }
 
@@ -3123,12 +3162,18 @@ def ScriptedResponder.answerCreate? (responder : ScriptedResponder)
     (world : SolidCore.Solidity.Shared.OpenWorld)
     (request : EvmCompiler.Simulation.CreateRequest) :
     Option EvmCompiler.Simulation.CreateResponse := do
-  let (name, args) ← decodeCreationInitCode? request.initCode
+  let named := decodeCreationInitCode? request.initCode
   let value := u256ToWord request.value
   let salt? := request.salt.map u256ToWord
   let (result, post?) ←
     responder.createRows.find? (fun row =>
-      row.1.toCreationRequest.matchesRequest name args value salt?)
+      if isRawCreateName row.1.contractName then
+        row.1.toCreationRequest.matchesRequest row.1.contractName
+          (byteArrayToBytes request.initCode) value salt?
+      else
+        match named with
+        | some (name, args) => row.1.toCreationRequest.matchesRequest name args value salt?
+        | none => false)
   let failed := !result.success || result.address == 0
   if failed && !((post?.map PostDelta.isEmpty).getD true) then
     none
@@ -6314,6 +6359,10 @@ inductive Expr where
   | contractRuntimeCode : String -> Expr
   | calldata : Expr
   | msgSig : Expr
+  | rawCalldataWord : String -> Nat -> Expr
+  /-- Evaluate a static mapping key and record the first word of the slot hash input. -/
+  | mappingKey : Expr -> Expr
+  | scratchWord : Nat -> Expr
   | caller : Expr
   | callValue : Expr
   | self : Expr
@@ -7278,6 +7327,9 @@ def Expr.orderFuel : Expr -> Nat
   | Expr.contractRuntimeCode _ => 1
   | Expr.calldata => 1
   | Expr.msgSig => 1
+  | Expr.rawCalldataWord _ _ => 1
+  | Expr.mappingKey key => Expr.orderFuel key + 1
+  | Expr.scratchWord _ => 1
   | Expr.caller => 1
   | Expr.callValue => 1
   | Expr.self => 1
@@ -7396,6 +7448,25 @@ def Expr.evalFuel (fuel : Nat)
                 , runtime )
           | Expr.calldata =>
               pure (Value.bytes (context.calldata.map normByte), runtime)
+          | Expr.mappingKey key => do
+              let (value, updated) ← Expr.evalFuel fuel context runtime key
+              let word ← value.expectWord
+              pure (value, updated.writeScratch 0 (wordToBytesBE 32 word))
+          | Expr.scratchWord offset =>
+              pure (.word (runtime.loadScratchWord offset), runtime)
+          | Expr.rawCalldataWord name ordinal => do
+              let some localValue := runtime.lookupLocal? name
+                | throw <| SolidityFailure.revert RevertData.typeMismatch
+              let .tuple fields ← runtime.derefMemoryValue localValue
+                | throw <| SolidityFailure.revert RevertData.typeMismatch
+              match fields[ordinal]? with
+              | some (.abiLazy (.uint _) (.word raw))
+              | some (.abiLazy (.dirtyCalldataWord raw) _) =>
+                  pure (.word raw, runtime)
+              | some field => do
+                  let word ← field.expectWord
+                  pure (.word word, runtime)
+              | none => throw <| SolidityFailure.revert RevertData.typeMismatch
           | Expr.msgSig =>
               pure
                 (Value.word (calldataSelectorWord context.calldata), runtime)
@@ -7962,6 +8033,9 @@ def Expr.evalFuel (fuel : Nat)
               let (argsValue, runtime') ←
                 Expr.evalFuel fuel context
                   runtimeOpts constructorArgsExpr
+              let argsValue ← if isRawCreateName contractName then
+                SolI.ofExcept (runtime'.materializeForValueUse context argsValue)
+                else pure argsValue
               let constructorArgs ←
                 match argsValue.asBytes? with
                 | some bytes => pure bytes
@@ -7969,7 +8043,8 @@ def Expr.evalFuel (fuel : Nat)
               let (result, adoptedState) ←
                 emitContractCreation context runtime'.state
                   contractName constructorArgs value salt?
-              if result.success then
+              if result.success || contractName == "#yul.create" ||
+                  (contractName == "#yul.createBubble" && result.output.isEmpty) then
                 pure
                   ( Value.word result.address
                   , { runtime' with
@@ -8755,7 +8830,12 @@ structure BindingDecl where
 
 mutual
 
+inductive ScratchWrite where
+  | word | byte | returnPrefix
+  deriving Repr
+
 inductive Stmt where
+  | scratchWrite : ScratchWrite -> Nat -> Expr -> Stmt
   | skip : Stmt
   | block : List Stmt -> Stmt
   | varDecl : Ty -> String -> Option Expr -> Stmt
@@ -8765,6 +8845,8 @@ inductive Stmt where
   | storageAliasPath : String -> String -> List Expr -> Stmt
   | storageAliasFrom : String -> String -> Stmt
   | storageAliasFromPath : String -> String -> List Expr -> Stmt
+  | returnPrefixedCode : Expr -> Stmt
+  | bindRawSlot : String -> StorageLayout -> Expr -> Stmt
   | storageAliasAssign : String -> String -> Stmt
   | storageAliasAssignPath : String -> String -> List Expr -> Stmt
   | storageAliasAssignFrom : String -> String -> Stmt
@@ -8924,6 +9006,10 @@ def Expr.normalizeStorageValueUses (pos : StoragePosition) : Expr -> Expr
   | Expr.contractRuntimeCode name => Expr.contractRuntimeCode name
   | Expr.calldata => Expr.calldata
   | Expr.msgSig => Expr.msgSig
+  | Expr.rawCalldataWord name i => Expr.rawCalldataWord name i
+  | Expr.mappingKey key =>
+      Expr.mappingKey (Expr.normalizeStorageValueUses StoragePosition.pointerUse key)
+  | Expr.scratchWord offset => Expr.scratchWord offset
   | Expr.caller => Expr.caller
   | Expr.callValue => Expr.callValue
   | Expr.self => Expr.self
@@ -9170,6 +9256,12 @@ def Stmt.normalizeStorageValueUses : Stmt -> Stmt
         (Expr.normalizeStorageValueUsesList StoragePosition.valueUse indexes)
   | Stmt.storageAliasAssignFrom aliasName source =>
       Stmt.storageAliasAssignFrom aliasName source
+  | Stmt.scratchWrite kind offset value =>
+      .scratchWrite kind offset (value.normalizeStorageValueUses StoragePosition.valueUse)
+  | Stmt.returnPrefixedCode data =>
+      Stmt.returnPrefixedCode (data.normalizeStorageValueUses StoragePosition.valueUse)
+  | Stmt.bindRawSlot name layout slot =>
+      Stmt.bindRawSlot name layout (slot.normalizeStorageValueUses StoragePosition.valueUse)
   | Stmt.storageAliasAssignFromPath aliasName source indexes =>
       Stmt.storageAliasAssignFromPath aliasName source
         (Expr.normalizeStorageValueUsesList StoragePosition.valueUse indexes)
@@ -9357,6 +9449,7 @@ end
 inductive Result where
   | normal : Runtime -> Result
   | returned : Runtime -> List Value -> Result
+  | constructorReturned : Runtime -> List Byte -> Result
   | selfdestructed : Runtime -> Result
   | reverted : Runtime -> RevertData -> Result
   | broke : Runtime -> Result
@@ -9393,6 +9486,7 @@ inductive SwitchBranchSelection where
 def Result.mapRuntime (f : Runtime -> Runtime) : Result -> Result
   | Result.normal runtime => Result.normal (f runtime)
   | Result.returned runtime values => Result.returned (f runtime) values
+  | Result.constructorReturned r bytes => Result.constructorReturned (f r) bytes
   | Result.selfdestructed runtime => Result.selfdestructed (f runtime)
   | Result.reverted runtime data => Result.reverted (f runtime) data
   | Result.broke runtime => Result.broke (f runtime)
@@ -9401,6 +9495,7 @@ def Result.mapRuntime (f : Runtime -> Runtime) : Result -> Result
 def Result.runtime : Result -> Runtime
   | Result.normal runtime => runtime
   | Result.returned runtime _ => runtime
+  | Result.constructorReturned r _ => r
   | Result.selfdestructed runtime => runtime
   | Result.reverted runtime _ => runtime
   | Result.broke runtime => runtime
@@ -9436,33 +9531,27 @@ def Runtime.emitEvent (context : Context)
   -- tags (topics/dataBytes are computed by typed encoders either way; the
   -- stored `indexed`/`data` Value lists match the pre-R3 shapes exactly).
   let values := values.map Value.untagFixedBytes
-  match context.eventDecl? name with
-  | some decl =>
-      let event? : Option Event :=
-        if decl.fields.isEmpty && decl.topic?.isNone then
-          some
-            { name := name
-              indexed := values.take decl.indexedCount
-              data := values.drop decl.indexedCount }
-        else
-          match decl.encodeFields? values with
-          | some encoded =>
-              some
-                { name := name
-                  indexed := encoded.indexedValues
-                  data := encoded.dataValues
-                  topics := encoded.topics
-                  dataBytes := encoded.dataBytes }
-          | none => none
-      match event? with
-      | some event =>
-          Except.ok
-            { runtime with
-              state := { runtime.state with
-                events := SolidCore.Solidity.Shared.Log.append
-                  runtime.state.events event
-                worldMutatedSinceAdoption := true } }
-      | none => Except.error RevertData.typeMismatch
+  let event? : Option Event := do
+    if name == "#yul.log4" || name == "#yul.log2" then
+      let data :: indexed := values | none
+      guard (indexed.length == (if name == "#yul.log2" then 2 else 4))
+      let bytes ← data.asBytes?
+      let topics ← indexed.mapM Value.asWord?
+      -- LOGn copies the memory slice verbatim and uses all 256 bits of
+      -- each stack operand, independent of its source-level Solidity type.
+      return { name, indexed, data := [data], topics, dataBytes := bytes }
+    let decl ← context.eventDecl? name
+    if decl.fields.isEmpty && decl.topic?.isNone then
+      return { name, indexed := values.take decl.indexedCount, data := values.drop decl.indexedCount }
+    let encoded ← decl.encodeFields? values
+    return { name, indexed := encoded.indexedValues, data := encoded.dataValues, topics := encoded.topics, dataBytes := encoded.dataBytes }
+  match event? with
+  | some event =>
+      Except.ok
+        { runtime with
+          state := { runtime.state with
+            events := SolidCore.Solidity.Shared.Log.append runtime.state.events event
+            worldMutatedSinceAdoption := true } }
   | none => Except.error RevertData.typeMismatch
 
 def externalErrorSelector : Word := 0x08c379a0
@@ -9815,6 +9904,7 @@ def internalCallFinish (fn : InternalFunction) (targets : List String)
       | Except.ok values =>
           internalCallAssign { r with locals := savedLocals } targets values
       | Except.error err => pure (Result.reverted r err)
+  | Result.constructorReturned r bytes => pure (.constructorReturned r bytes)
   | Result.selfdestructed r =>
       -- Halts the whole external frame; propagate until the entry
       -- `callBodyResult` maps it to `returned []`.
@@ -9935,6 +10025,42 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
                   | Except.error err => pure (Result.reverted runtime err)
               | Except.error err => pure (Result.reverted runtime err)
           | none => pure (Result.reverted runtime RevertData.typeMismatch)
+      | Stmt.scratchWrite kind offset expr => do
+          match ← (Expr.eval context runtime expr).caught with
+          | .error err => pure (.reverted runtime err)
+          | .ok (value, updated) =>
+              let bytes : Except RevertData (List Byte) := do
+                match kind with
+                | .word => return wordToBytesBE 32 (← value.expectWord)
+                | .byte => return [normByte (← value.expectWord)]
+                | .returnPrefix =>
+                    let .bytes data ← updated.derefMemoryValue value | throw RevertData.typeMismatch
+                    return data.take 32
+              match bytes with
+              | .ok payload =>
+                  if offset + payload.length <= 64 then pure (.normal (updated.writeScratch offset payload))
+                  else pure (.reverted updated RevertData.typeMismatch)
+              | .error err => pure (.reverted updated err)
+      | Stmt.returnPrefixedCode data => do
+          if !context.construction then
+            pure (.reverted runtime RevertData.typeMismatch)
+          else
+            match ← (Expr.eval context runtime data).caught with
+            | .error e => pure (.reverted runtime e)
+            | .ok (v, r) =>
+                match r.derefMemoryValueDeep v with
+                | .ok (.bytes bytes) => pure (.constructorReturned r (0 :: bytes))
+                | _ => pure (.reverted r RevertData.typeMismatch)
+      | Stmt.bindRawSlot name layout slot => do
+          match ← (Expr.eval context runtime slot).caught with
+          | .error err => pure (.reverted runtime err)
+          | .ok (value, updated) =>
+              match value.expectWord with
+              | .error err => pure (.reverted updated err)
+              | .ok word =>
+                  match updated.assignStorageRefValue? name (.storageSlotRef (normWord word) layout) with
+                  | some result => pure (.normal result)
+                  | none => pure (.reverted updated RevertData.typeMismatch)
       | Stmt.storageAliasAssign name target =>
           match
             runtime.assignStorageRefValue? name (Value.storageRef target)
@@ -10462,7 +10588,7 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
                         | Except.ok args =>
                             pure
                               (Result.reverted runtime''
-                                (RevertData.custom name args))
+                                (RevertData.fromCustom name args))
                         | Except.error err =>
                             pure (Result.reverted runtime'' err)
                   | Except.error err => pure (Result.reverted runtime'' err)
@@ -10896,13 +11022,13 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
                       | some values =>
                           pure
                             (Result.reverted runtime'
-                              (RevertData.custom name values))
+                              (RevertData.fromCustom name values))
                       | none =>
                           pure (Result.reverted runtime' RevertData.typeMismatch)
                   | none =>
                       pure
                         (Result.reverted runtime'
-                          (RevertData.custom name values))
+                          (RevertData.fromCustom name values))
               | Except.error err => pure (Result.reverted runtime' err)
           | Except.error err => pure (Result.reverted runtime err)
       | Stmt.emitEvent name exprs => do
@@ -11157,7 +11283,7 @@ def FunctionDef.callBodyResult (function : FunctionDef)
   | Result.normal runtime' =>
       match function.collectReturns runtime' with
       | Except.ok values =>
-          CallResult.returned runtime'.state
+          CallResult.returned { runtime'.state with constructorOutput? := none }
             (values.map Value.untagFixedBytes)
       | Except.error err =>
           CallResult.reverted state err.untagFixedBytes
@@ -11165,19 +11291,21 @@ def FunctionDef.callBodyResult (function : FunctionDef)
       if values.isEmpty then
         match function.collectReturns runtime' with
         | Except.ok namedValues =>
-            CallResult.returned runtime'.state
+            CallResult.returned { runtime'.state with constructorOutput? := none }
               (namedValues.map Value.untagFixedBytes)
         | Except.error err =>
             CallResult.reverted state err.untagFixedBytes
       else
         match function.coerceReturnValues runtime' values with
         | Except.ok coerced =>
-            CallResult.returned runtime'.state
+            CallResult.returned { runtime'.state with constructorOutput? := none }
               (coerced.map Value.untagFixedBytes)
         | Except.error err =>
             CallResult.reverted state err.untagFixedBytes
+  | Result.constructorReturned r code =>
+      CallResult.returned {r.state with constructorOutput? := some code} []
   | Result.selfdestructed runtime' =>
-      CallResult.returned runtime'.state []
+      CallResult.returned { runtime'.state with constructorOutput? := none } []
   | Result.reverted runtime' revert =>
       let _ := runtime'
       CallResult.reverted state revert.untagFixedBytes
@@ -11266,6 +11394,7 @@ inductive FunctionExitKind where
   | fallthroughNamedReturns
   | bareReturnCollectsNamedReturns
   | explicitReturnValues
+  | constructorReturnsCode
   | selfdestructReturnsEmpty
   | revertRollsBack
   | invalidControlReverts
@@ -11278,6 +11407,7 @@ def FunctionExitKind.ofBodyResult : Result -> FunctionExitKind
         FunctionExitKind.bareReturnCollectsNamedReturns
       else
         FunctionExitKind.explicitReturnValues
+  | Result.constructorReturned _ _ => FunctionExitKind.constructorReturnsCode
   | Result.selfdestructed _ => FunctionExitKind.selfdestructReturnsEmpty
   | Result.reverted _ _ => FunctionExitKind.revertRollsBack
   | Result.broke _ => FunctionExitKind.invalidControlReverts

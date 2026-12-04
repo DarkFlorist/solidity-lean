@@ -1,0 +1,29 @@
+
+open SolidCore.Solidity
+
+def main (args : List String) : IO Unit := do
+  let [file] := args | throw (IO.userError "usage: Probe <inputs>")
+  let contract ← match TypeCheck.CheckedInput.contract MulDiv.importedSourceUnit "MulDivProbe" with
+    | .ok c => pure c
+    | .error e => throw (IO.userError s!"source lowering: {repr e}")
+  for line in ← IO.FS.lines file do
+    let mode :: inputs := line.splitOn " " | throw (IO.userError "missing mode")
+    let vals ← inputs.mapM fun v => match v.toNat? with
+      | some n => pure (Source.Value.word n)
+      | none => throw (IO.userError "bad word")
+    let (name, vals) := if mode == "-2" then ("scalar", vals) else if mode == "-1" then ("floor", vals) else ("rounded", vals ++ [.word (mode.toNat?.getD 255)])
+    match TypeCheck.CheckedContract.callFunctionWithContext 5000 contract name Source.Context.empty Source.State.empty vals with
+    | .ok (.returned _ [.word n]) => IO.println s!"ok {n}"
+    | .ok (.reverted _ (.error message)) => IO.println s!"error {message}"
+    | .ok (.reverted _ (.panic n)) => IO.println s!"panic {n}"
+    | .ok (.reverted _ e) => throw (IO.userError s!"unexpected revert: {repr e}")
+    | .ok (.returned _ _) => throw (IO.userError "wrong ABI return shape")
+    | .error e => throw (IO.userError s!"call: {repr e}")
+
+  for size in [0, 1, 4, 31, 32, 33, 65] do
+    let bytes := List.range size
+    match TypeCheck.CheckedContract.callFunctionWithContext 5000 contract "bubble" Source.Context.empty Source.State.empty [.bytes bytes] with
+    | .ok (.reverted _ .empty) => if size != 0 then throw (IO.userError "lost revert bytes")
+    | .ok (.reverted _ (.raw out)) => if out != bytes || size == 0 then throw (IO.userError "wrong revert bytes")
+    | _ => throw (IO.userError s!"expected raw revert of length {size}")
+    IO.println s!"rethrew {size}"

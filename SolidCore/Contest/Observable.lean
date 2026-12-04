@@ -43,6 +43,7 @@ def renderCustomErrorName (name : String) : String :=
 
 def renderRevert (rd : SolidCore.Solidity.Source.RevertData) : String :=
   match rd with
+  | RevertData.exceptional kind => "exceptional:" ++ reprStr kind
   | RevertData.empty => "empty"
   | RevertData.panic w => "panic:" ++ toString (SolidCore.Solidity.Shared.norm w)
   | RevertData.error s => "error:" ++ s

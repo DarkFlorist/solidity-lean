@@ -4751,7 +4751,7 @@ def Expr.stripPushIndexPath? : Expr -> Option (Expr × List Expr)
    The mode flip itself lives on the unified `Expr.storageRead` constructor
    (`header` -> `load`). -/
 
-set_option maxHeartbeats 1000000 in
+set_option maxHeartbeats 2500000 in
 mutual
 
 /-- WS1 Stage 3 (dedup): the depth-2 `address(T(inner))` conversion lowering,
@@ -5104,6 +5104,25 @@ def Expr.toCore? (storageNames : List Name) : Expr -> Option CoreExpr
   | Expr.member (Expr.ident "tx") "origin" =>
       some (SolidCore.Solidity.Source.Expr.env
         SolidCore.Solidity.Source.EnvWord.txOrigin)
+  | Expr.call (Expr.ident (marker@"#yul.create")) [Arg.positional code]
+  | Expr.call (Expr.ident (marker@"#yul.createBubble")) [Arg.positional code] => do
+      let payload ← Expr.toCore? storageNames code
+      some (.contractCreate marker payload (.word 0) none true)
+  | Expr.call (Expr.ident (marker@"#yul.create")) [Arg.positional code, Arg.positional salt]
+  | Expr.call (Expr.ident (marker@"#yul.createBubble")) [Arg.positional code, Arg.positional salt] => do
+      let payload ← Expr.toCore? storageNames code
+      let saltCore ← Expr.toCore? storageNames salt
+      some (.contractCreate marker payload (.word 0) (some saltCore) true)
+  | Expr.call (Expr.ident "#yul.mappingKey") [Arg.positional key] => do
+      return .mappingKey (← Expr.toCore? storageNames key)
+  | Expr.call (Expr.ident "#yul.scratchLoad") [Arg.positional (Expr.literal (.number text))] => do
+      let offset ← parseNumberNat? text
+      guard (offset <= 32)
+      some (.scratchWord offset)
+  | Expr.call (Expr.ident "#yul.calldataWord")
+      [Arg.positional (Expr.ident name), Arg.positional (Expr.literal (.number text))] => do
+      let index ← parseNumberNat? text
+      some (.rawCalldataWord name index)
   | Expr.call (Expr.ident "gasleft") [] =>
       some (SolidCore.Solidity.Source.Expr.env
         SolidCore.Solidity.Source.EnvWord.gasleft)
@@ -5927,6 +5946,11 @@ def Expr.abiTy? (storageNames : List Name) : Expr -> Option Ty
   | Expr.member (Expr.ident "block") "timestamp" => some (Ty.uint 256)
   | Expr.member (Expr.ident "tx") "gasprice" => some (Ty.uint 256)
   | Expr.member (Expr.ident "tx") "origin" => some (Ty.address false)
+  | Expr.call (Expr.ident "#yul.create") _
+  | Expr.call (Expr.ident "#yul.createBubble") _ => some (Ty.address false)
+  | Expr.call (Expr.ident "#yul.mappingKey") [Arg.positional key] => Expr.abiTy? storageNames key
+  | Expr.call (Expr.ident "#yul.scratchLoad") [_] => some (Ty.uint 256)
+  | Expr.call (Expr.ident "#yul.calldataWord") [_, _] => some (Ty.uint 256)
   | Expr.call (Expr.ident "gasleft") [] => some (Ty.uint 256)
   | Expr.call (Expr.ident "blockhash") [_] => some (Ty.bytesN 32)
   | Expr.call (Expr.ident "blobhash") [_] => some (Ty.bytesN 32)

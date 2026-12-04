@@ -799,32 +799,6 @@ def ModifierInvocations.dropBaseConstructorInvocations
       else
         invocation :: tail
 
-/-- Qualified-constant `ConstantEnv` entries for reads through a type name.
-    For every contract/library `decl`, every constant reachable through it (its
-    own + inherited, in C3 order) is registered under the joined key
-    `decl.name . const` — so `Base.K`, `L.LK`, and even `Derived.K` (a constant
-    inherited into `Derived`) all resolve to the constant's initializer. -/
-def ContractDecl.qualifiedConstantEntries (contracts : List ContractDecl)
-    (decl : ContractDecl) : ConstantEnv :=
-  let order :=
-    match ContractDecl.dispatchOrder? contracts decl with
-    | some order => order
-    | none => [decl]
-  concatMapList
-    (fun c =>
-      (ContractDecl.directStateVars c).filterMap
-        (fun sv =>
-          match StateVarDecl.constantEntry? sv with
-          | some (_, ty, e) =>
-              some
-                (qualifiedConstantKey (pathOfName decl.name) sv.name, ty, e)
-          | none => none))
-    order
-
-def ContractDecls.qualifiedConstantEntries (contracts : List ContractDecl) :
-    ConstantEnv :=
-  concatMapList (ContractDecl.qualifiedConstantEntries contracts) contracts
-
 /-- Constants visible (unqualified) in `decl`'s OWN lexical scope: `decl`'s own
     contract-level constants plus those inherited from its base contracts, in
     C3 order (most-derived-first, so `decl`'s own constant shadows an inherited
@@ -845,6 +819,33 @@ def ContractDecl.scopedConstantEntries (contracts : List ContractDecl)
     (fun c =>
       (ContractDecl.directStateVars c).filterMap StateVarDecl.constantEntry?)
     order
+
+/-- Qualified-constant `ConstantEnv` entries for reads through a type name.
+    For every contract/library `decl`, every constant reachable through it (its
+    own + inherited, in C3 order) is registered under the joined key
+    `decl.name . const` — so `Base.K`, `L.LK`, and even `Derived.K` (a constant
+    inherited into `Derived`) all resolve to the constant's initializer. -/
+def ContractDecl.qualifiedConstantEntries (contracts : List ContractDecl)
+    (decl : ContractDecl) : ConstantEnv :=
+  let order :=
+    match ContractDecl.dispatchOrder? contracts decl with
+    | some order => order
+    | none => [decl]
+  concatMapList
+    (fun c =>
+      (ContractDecl.directStateVars c).filterMap
+        (fun sv =>
+          match StateVarDecl.constantEntry? sv with
+          | some (_, ty, e) =>
+              some
+                (qualifiedConstantKey (pathOfName decl.name) sv.name, ty,
+                  Expr.inlineConstants (ContractDecl.scopedConstantEntries contracts c) e)
+          | none => none))
+    order
+
+def ContractDecls.qualifiedConstantEntries (contracts : List ContractDecl) :
+    ConstantEnv :=
+  concatMapList (ContractDecl.qualifiedConstantEntries contracts) contracts
 
 /-- Names of NON-constant state variables visible (unqualified) in `decl`'s OWN
     lexical scope: `decl`'s own storage / transient / immutable state variables
@@ -946,8 +947,10 @@ def ContractDecl.inheritedStateVars (contracts : List ContractDecl)
     into the member-rewrite type environment (#197). -/
 def ContractDecl.resolveStructsInHierarchy (env : StructEnv)
     (contracts : List ContractDecl) (decl : ContractDecl) : ContractDecl :=
-  ContractDecl.resolveStructsWithInheritedVars env
-    (ContractDecl.inheritedStateVars contracts decl) decl
+  let order := (ContractDecl.dispatchOrder? contracts decl).getD [decl]
+  let lexicalEnv := ContractDecl.structEnvFromContractsInScope env order
+  ContractDecl.resolveStructsWithInheritedVars lexicalEnv
+    (ContractDecl.inheritedStateVarsOfOrder order) decl
 
 def FunctionDecl.names (functions : List FunctionDecl) : List Name :=
   functions.filterMap (fun function => function.name)
@@ -2005,14 +2008,15 @@ def ContractDecl.constructorBodyForDeployment?
         some (params, initStmts, baseArgCore, [bodyCore])
   | _ => none
 
-def ContractDecl.toCoreFromOrders? (allContracts : List ContractDecl)
+private def ContractDecl.toCoreFromOrdersWithConstructor? (allContracts : List ContractDecl)
     (sourceUsingDecls : List UsingDecl)
     (sourceFunctions : List FunctionDecl) (sourceEvents : List EventDecl)
     (sourceErrors : List ErrorDecl)
     (sourceConstants : List StateVarDecl)
     (sourceUserValueTypes : List UserValueTypeDecl)
     (sourceEnums : List EnumDecl) (sourceStructs : List StructDecl)
-    (storageOrder dispatchOrder : List ContractDecl) :
+    (storageOrder dispatchOrder : List ContractDecl)
+    (constructor : Unit → Option CoreFunctionDef) :
     Option CoreContract := do
   let allContracts :=
     appendUniqueContracts allContracts
@@ -2051,9 +2055,7 @@ def ContractDecl.toCoreFromOrders? (allContracts : List ContractDecl)
     dispatchOrder.map (ContractDecl.resolveEnums enumEnv)
   let structEnv :=
     let freeEnv := StructEnv.extendDecls [] sourceStructs
-    ContractDecl.structEnvFromContractsInScope
-      (ContractDecl.structEnvWithQualifiedContracts freeEnv allContracts)
-      allContracts
+    ContractDecl.structEnvWithQualifiedContracts freeEnv allContracts
   let usingContracts := allContracts
   let usingFreeFunctions :=
     sourceFunctions ++
@@ -2393,7 +2395,8 @@ def ContractDecl.toCoreFromOrders? (allContracts : List ContractDecl)
   -- a dispatch ID corrupts the read (caught by the frontend-frontier lane).
   let fnIdCandidates :=
     ((availableFunctions ++ sourceFunctions).filterMap FunctionDecl.name).filter
-      (fun n => !storageNames.contains n)
+      (fun n => (stateNameRuntimeKey? n storageNames).isNone &&
+        !stateNameIsImmutable n storageNames)
   -- Include modifier- and constructor-body value uses so a function used as a
   -- value ONLY inside a modifier or constructor still gets a dispatch ID and a
   -- table stamp (boundary-completion arc, ctor/modifier residue). The
@@ -2444,13 +2447,11 @@ def ContractDecl.toCoreFromOrders? (allContracts : List ContractDecl)
   -- the splice-era treatment: bodies are already contextualized/super-free
   -- (`contextualSuperHelpers?`/`libraryHelperFunctions`), so no contract-name
   -- rewrites are re-run.
-  -- R1 perf: LIBRARY helpers are eager (small set; constructors may call them
-  -- via `using`), but SUPER/BASE helpers are elaborated ON DEMAND — the
-  -- candidate sets are O(#contracts x #functions) (`asBaseHelper?` maps every
-  -- function of every contract) while actual call sites are few, and eagerly
-  -- elaborating them all made whole-contract elaboration ~5x slower (measured
-  -- on the openzeppelin-erc20 lane: 7.3s -> 36s per eval). Demand is seeded
-  -- from every eagerly-emitted body and iterated to a fixpoint.
+  -- The deployed table also serves constructor execution. Seed library, base
+  -- and super demand from its fully lowered body (including inherited
+  -- constructors, state initializers, modifiers and base argument calls).
+  -- If constructor lowering is unavailable, preserve eager library entries.
+  let ctor := if libraryHelpers.isEmpty then none else constructor ()
   let elabHelper := fun (fn : FunctionDecl) =>
     FunctionDecl.toCore?
       storageNames constants stateEnv allContracts sourceUsingDecls
@@ -2470,7 +2471,7 @@ def ContractDecl.toCoreFromOrders? (allContracts : List ContractDecl)
           some (some { fd with name := key, selector? := none })
         else
           some none)
-      libraryHelpers
+      (if ctor.isSome then [] else libraryHelpers)
   -- Function-boundary refactor stage 2: value-boundary FREE functions also get
   -- selector-less table entries (they are resolved via the freeFunctions branch
   -- of `internalCallParts?` and node-emitted under the same `internalTableKey?`).
@@ -2498,7 +2499,7 @@ def ContractDecl.toCoreFromOrders? (allContracts : List ContractDecl)
   let eagerEntries :=
     concatLists functionGroups ++ libraryInternalEntries ++ freeInternalEntries
   let helperCandidates :=
-    (superHelpers ++ baseHelpers).filter
+    ((if ctor.isSome then libraryHelpers else []) ++ superHelpers ++ baseHelpers).filter
       (fun fn => FunctionDecl.isBoundaryCallee fn && fn.body.isSome)
   let bodySeedKeys :=
     concatMapList
@@ -2514,12 +2515,23 @@ def ContractDecl.toCoreFromOrders? (allContracts : List ContractDecl)
       let fnDecl ←
         availableFunctions.find? (fun fn => fn.name == some pair.fst)
       FunctionDecl.internalTableKey? fnDecl
-  let seedKeys := bodySeedKeys ++ valueSeedKeys
+  let constructorKeys := ctor.toList.flatMap (fun fd => CoreStmt.collectInternalCallKeys fd.body)
+  let seedKeys := constructorKeys ++ bodySeedKeys ++ valueSeedKeys
   let demandedEntries ←
     FunctionDecls.demandedHelperEntries elabHelper
       (helperCandidates.length + 1) helperCandidates seedKeys []
-  let functions :=
-    CoreFunctionDefs.dedupInternalByName (eagerEntries ++ demandedEntries)
+  -- Keep the established lookup order if a user free function happens to
+  -- share a synthetic helper key. Library entries precede free entries.
+  let libraryKeys :=
+    if ctor.isSome then
+      (libraryHelpers.filter (fun fn => FunctionDecl.isBoundaryCallee fn && fn.body.isSome)
+        ).filterMap FunctionDecl.internalTableKey?
+    else []
+  let (demandedLibraries, demandedBases) :=
+    demandedEntries.partition (fun fd => libraryKeys.contains fd.name)
+  let functions := CoreFunctionDefs.dedupInternalByName
+    (concatLists functionGroups ++ libraryInternalEntries ++ demandedLibraries ++
+      freeInternalEntries ++ demandedBases)
   -- Stage C: stamp dispatch IDs onto the selector-less table entries of the
   -- numbered (used-as-value) functions; `Contract.table` projects them onto
   -- `InternalFunction.id?` for run-time pointer dispatch.
@@ -2690,9 +2702,7 @@ def ContractDecl.constructorFunctionFromOrders?
     sourceStructs.map (StructDecl.resolveEnums enumEnv)
   let structEnv :=
     let freeEnv := StructEnv.extendDecls [] sourceStructs
-    ContractDecl.structEnvFromContractsInScope
-      (ContractDecl.structEnvWithQualifiedContracts freeEnv allContracts)
-      allContracts
+    ContractDecl.structEnvWithQualifiedContracts freeEnv allContracts
   let usingContracts := allContracts
   let usingFreeFunctions :=
     sourceFunctions ++
@@ -3019,7 +3029,8 @@ def ContractDecl.constructorFunctionFromOrders?
   -- (boundary-completion arc, ctor/modifier residue).
   let fnIdCandidates :=
     ((availableFunctions ++ sourceFunctions).filterMap FunctionDecl.name).filter
-      (fun n => !storageNames.contains n)
+      (fun n => (stateNameRuntimeKey? n storageNames).isNone &&
+        !stateNameIsImmutable n storageNames)
   let constructorDecls : List FunctionDecl :=
     concatMapList
       (fun contract =>
@@ -3118,6 +3129,26 @@ def ContractDecl.constructorFunctionFromOrders?
       body :=
         SolidCore.Solidity.Source.Stmt.normalizeStorageValueUses
           (SolidCore.Solidity.Source.Stmt.block stmts) }
+
+def ContractDecl.toCoreFromOrders? (allContracts : List ContractDecl)
+    (sourceUsingDecls : List UsingDecl)
+    (sourceFunctions : List FunctionDecl) (sourceEvents : List EventDecl)
+    (sourceErrors : List ErrorDecl)
+    (sourceConstants : List StateVarDecl)
+    (sourceUserValueTypes : List UserValueTypeDecl)
+    (sourceEnums : List EnumDecl) (sourceStructs : List StructDecl)
+    (storageOrder dispatchOrder : List ContractDecl) :
+    Option CoreContract := do
+  let constructor := fun () => do
+    let target ← dispatchOrder.head?
+    ContractDecl.constructorFunctionFromOrders?
+      allContracts sourceUsingDecls sourceFunctions sourceEvents sourceErrors
+      sourceConstants sourceUserValueTypes sourceEnums sourceStructs
+      storageOrder dispatchOrder target.name
+  ContractDecl.toCoreFromOrdersWithConstructor?
+    allContracts sourceUsingDecls sourceFunctions sourceEvents sourceErrors
+    sourceConstants sourceUserValueTypes sourceEnums sourceStructs
+    storageOrder dispatchOrder constructor
 
 def ContractDecl.toCore? (decl : ContractDecl) : Option CoreContract :=
   ContractDecl.toCoreFromOrders? [decl] [] [] [] [] [] [] [] [] [decl] [decl]
