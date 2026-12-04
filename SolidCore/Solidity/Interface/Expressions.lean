@@ -2200,6 +2200,17 @@ def Expr.annotateAbiFuel : Nat -> TypeEnv -> Expr -> Expr
   | 0, _, expr => expr
   | fuel + 1, env, expr =>
       let annotate := Expr.annotateAbiFuel fuel env
+      let annotateCallTarget := fun target =>
+        let annotated := annotate target
+        match annotated with
+        | Expr.index .. =>
+            -- Struct fields resolve to ordinal indexes. Preserve the contract
+            -- type of the loaded receiver for external call lookup.
+            match Expr.abiTyWithEnv? env annotated with
+            | some ty@(Ty.user _) =>
+                Expr.call (Expr.typeName ty) [Arg.positional annotated]
+            | _ => annotated
+        | _ => annotated
       let annotateArg : Arg -> Arg
         | Arg.positional argExpr => Arg.positional (annotate argExpr)
         | Arg.named name argExpr => Arg.named name (annotate argExpr)
@@ -2368,10 +2379,10 @@ def Expr.annotateAbiFuel : Nat -> TypeEnv -> Expr -> Expr
           Expr.callWithOptions (Expr.newExpr ty [])
             (options.map annotateOption) (args.map annotateAbiArg)
       | Expr.call (Expr.member target name) args =>
-          Expr.call (Expr.member (annotate target) name)
+          Expr.call (Expr.member (annotateCallTarget target) name)
             (args.map annotateAbiArg)
       | Expr.callWithOptions (Expr.member target name) options args =>
-          Expr.callWithOptions (Expr.member (annotate target) name)
+          Expr.callWithOptions (Expr.member (annotateCallTarget target) name)
             (options.map annotateOption) (args.map annotateAbiArg)
       | Expr.call (Expr.typeName ty) [Arg.positional argExpr] =>
           let annotated := annotate argExpr
@@ -2548,6 +2559,7 @@ def Stmt.annotateAbiInSeqFuel :
       | Stmt.continue => (Stmt.continue, env)
       | Stmt.unchecked body => (Stmt.unchecked (annotateStmt body), env)
       | Stmt.inlineAssembly code => (Stmt.inlineAssembly code, env)
+      | Stmt.inlineYul assembly => (Stmt.inlineYul assembly, env)
       | Stmt.modifierPlaceholder => (Stmt.modifierPlaceholder, env)
 
 def Stmt.annotateAbiFuel (fuel : Nat) (env : TypeEnv) (stmt : Stmt) :
@@ -3375,6 +3387,7 @@ def Stmt.resolveInterfaceIdsFuel : Nat -> InterfaceIdEnv -> Stmt -> Stmt
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveInterfaceIdsFuel :
@@ -3661,6 +3674,7 @@ def Stmt.resolveSelectorsFuel :
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveSelectorsFuel :
@@ -3954,6 +3968,7 @@ def Stmt.resolveEventSelectorsFuel :
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveEventSelectorsFuel :
@@ -4138,6 +4153,7 @@ def Stmt.resolveFunctionAddressesFuel :
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveFunctionAddressesFuel :
@@ -4314,6 +4330,7 @@ def Stmt.resolveNamedEventErrorArgsFuel :
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveNamedEventErrorArgsFuel :
@@ -4612,6 +4629,8 @@ def Stmt.renameIdentsFuel : Nat -> NameAliasEnv -> Stmt -> Stmt
   | fuel + 1, env, Stmt.unchecked body =>
       Stmt.unchecked (Stmt.renameIdentsFuel fuel env body)
   | _ + 1, _, Stmt.inlineAssembly code => Stmt.inlineAssembly code
+  | _ + 1, env, Stmt.inlineYul assembly =>
+      Stmt.inlineYul { assembly with externals := assembly.externals.map env.resolve }
   | _ + 1, _, Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 termination_by fuel _ _ => fuel
 
@@ -6512,6 +6531,7 @@ def Stmt.inlineInternalFunctionAliasesFuel
         (Stmt.inlineInternalFunctionAliasesFuel
           functions freeFunctions fuel aliasEnv body)
   | _ + 1, _, Stmt.inlineAssembly code => Stmt.inlineAssembly code
+  | _ + 1, _, Stmt.inlineYul assembly => Stmt.inlineYul assembly
   | _ + 1, _, Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 termination_by fuel _ _ => fuel
 
@@ -8139,6 +8159,18 @@ def Expr.anfHoistableCallStorageReturn
 
 def anfHoistFuel : Nat := 100000
 
+def Expr.anfReceiverIsCall : Expr → Bool
+  | .call (.typeName _) [.positional inner] => Expr.anfReceiverIsCall inner
+  | .call (.typeName _) _ => false
+  | .call .. | .callWithOptions .. => true
+  | _ => false
+
+private def anfPreludeTypeEnv (env : TypeEnv) (prelude : List Stmt) : TypeEnv :=
+  prelude.foldl (fun localEnv stmt =>
+    match stmt with
+    | .varDecl bindings _ => VarBindings.extendTypeEnv localEnv bindings
+    | _ => localEnv) env
+
 mutual
 
 /-- Hoist every nested single-return call out of `e`, returning
@@ -8245,8 +8277,14 @@ def Expr.anfHoist
           if apre.isEmpty && bpre.isEmpty then
             (c3, cpre, Expr.ternary cond' a' b')
           else
-            match Expr.abiTyWithInternalFunctionsEnv?
-                functions freeFunctions env e with
+            let resultTy :=
+              (Expr.abiTyWithInternalFunctionsEnv? functions freeFunctions env e).orElse fun _ => do
+                let thenTy ← Expr.abiTyWithInternalFunctionsEnv?
+                  functions freeFunctions (anfPreludeTypeEnv env apre) a'
+                let elseTy ← Expr.abiTyWithInternalFunctionsEnv?
+                  functions freeFunctions (anfPreludeTypeEnv env bpre) b'
+                Ty.commonImplicit? thenTy elseTy
+            match resultTy with
             | some ty =>
                 let t := anfHoistName c3
                 let decl := Stmt.varDecl
@@ -8279,6 +8317,25 @@ def Expr.anfHoist
       | Expr.call callee args =>
           let args := Expr.reorderNamedInternalCallArgs functions freeFunctions
             env callee args
+          let storageParams :=
+            match callee with
+            | Expr.ident name =>
+                if args.all (fun arg => match arg with | .positional _ => true | _ => false) then
+                  let resolved :=
+                    (FunctionDecl.findInternalCalleeWithArgs? functions env name args).orElse
+                      (fun _ => FunctionDecl.findInternalCalleeWithArgs? freeFunctions env name args)
+                  match resolved with
+                  | some (fn, _) => fn.params.map (fun p => p.location == some DataLocation.storage)
+                  | none => []
+                else []
+            | _ => []
+          -- Evaluate a call-valued receiver before evaluating the arguments.
+          let (cTarget, targetPre, callee') :=
+            match callee with
+            | Expr.member receiver _ =>
+                if Expr.anfReceiverIsCall receiver then rec1 c callee
+                else (c, [], callee)
+            | _ => (c, [], callee)
           -- solc's legacy codegen evaluates addmod/mulmod arguments from the
           -- modulus back to the first operand. The generic call schedule is
           -- left-to-right, so hoist side-effecting nested calls in the builtin
@@ -8288,7 +8345,7 @@ def Expr.anfHoist
             | Expr.ident name,
                 [Arg.positional a, Arg.positional b, Arg.positional m] =>
                 if name == "addmod" || name == "mulmod" then
-                  let (c1, pm, m') := rec1 c m
+                  let (c1, pm, m') := rec1 cTarget m
                   let (c2, pb, b') := rec1 c1 b
                   let (c3, pa, a') := rec1 c2 a
                   -- A later hoisted operand can mutate storage read by an
@@ -8313,10 +8370,18 @@ def Expr.anfHoist
                   , pm ++ mpre ++ pb ++ bpre ++ pa
                   , [Arg.positional a', Arg.positional b'', Arg.positional m''] )
                 else
-                  recArgs c args
-            | _, _ => recArgs c args
-          match Expr.anfHoistableCallTy? functions freeFunctions env
-              externalCallKindEnv storageNames (Expr.call callee args) with
+                  recArgs cTarget storageParams args
+            | _, _ => recArgs cTarget storageParams args
+          let pre := targetPre ++ apre
+          let call := Expr.call callee' args'
+          let resultTy :=
+            (Expr.anfHoistableCallTy? functions freeFunctions env
+              externalCallKindEnv storageNames (Expr.call callee args)).orElse fun _ =>
+                if pre.isEmpty then none else
+                  let callEnv := anfPreludeTypeEnv env pre
+                  Expr.anfHoistableCallTy? functions freeFunctions callEnv
+                    externalCallKindEnv storageNames (Expr.annotateAbi callEnv call)
+          match resultTy with
           | some retTy =>
               let t := anfHoistName cArgs
               -- R3 (#188): a storage-pointer return hoists to a STORAGE temp.
@@ -8329,16 +8394,16 @@ def Expr.anfHoist
               let decl := Stmt.varDecl
                 [{ name := some t, ty := some (Ty.anfTempTy retTy),
                    location := location }]
-                (some (Expr.call callee args'))
-              (cArgs + 1, apre ++ [decl], Expr.ident t)
+                (some call)
+              (cArgs + 1, pre ++ [decl], Expr.ident t)
           | none =>
-              (cArgs, apre, Expr.call callee args')
+              (cArgs, pre, call)
       | Expr.callWithOptions callee opts args =>
           match Expr.anfHoistableCallTy? functions freeFunctions env
               externalCallKindEnv storageNames
               (Expr.callWithOptions callee opts args) with
           | some retTy =>
-              let (c1, apre, args') := recArgs c args
+              let (c1, apre, args') := recArgs c [] args
               let t := anfHoistName c1
               let location :=
                 if Expr.anfHoistableCallStorageReturn
@@ -8353,20 +8418,20 @@ def Expr.anfHoist
                 (some (Expr.callWithOptions callee opts args'))
               (c1 + 1, apre ++ [decl], Expr.ident t)
           | none =>
-              let (c1, apre, args') := recArgs c args
+              let (c1, apre, args') := recArgs c [] args
               (c1, apre, Expr.callWithOptions callee opts args')
       | Expr.newExpr ty args =>
-          let (c1, apre, args') := recArgs c args
+          let (c1, apre, args') := recArgs c [] args
           (c1, apre, Expr.newExpr ty args')
 termination_by fuel _ _ => fuel
 
 def Args.anfHoist
     (functions freeFunctions : List FunctionDecl) (env : TypeEnv)
     (externalCallKindEnv : ExternalCallKindEnv) (storageNames : List Name) :
-    Nat -> Nat -> List Arg -> (Nat × List Stmt × List Arg)
-  | 0, c, args => (c, [], args)
-  | _, c, [] => (c, [], [])
-  | fuel + 1, c, arg :: rest =>
+    Nat -> Nat -> List Bool -> List Arg -> (Nat × List Stmt × List Arg)
+  | 0, c, _, args => (c, [], args)
+  | _, c, _, [] => (c, [], [])
+  | fuel + 1, c, storageParams, arg :: rest =>
       let (c1, p1, arg') :=
         match arg with
         | Arg.positional e =>
@@ -8378,7 +8443,7 @@ def Args.anfHoist
               externalCallKindEnv storageNames fuel c e
             (c', p, Arg.named n e')
       let (c2, p2, rest') := Args.anfHoist functions freeFunctions env
-        externalCallKindEnv storageNames fuel c1 rest
+        externalCallKindEnv storageNames fuel c1 (storageParams.drop 1) rest
       if p2.isEmpty then
         (c2, p1, arg' :: rest')
       else
@@ -8396,9 +8461,12 @@ def Args.anfHoist
             functions freeFunctions env argExpr with
         | some argTy =>
             let t := anfHoistName c2
+            let location :=
+              if storageParams.headD false then some DataLocation.storage
+              else Ty.anfHoistLocation? argTy
             let decl := Stmt.varDecl
               [{ name := some t, ty := some (Ty.anfTempTy argTy),
-                 location := Ty.anfHoistLocation? argTy }]
+                 location := location }]
               (some argExpr)
             (c2 + 1, p1 ++ [decl] ++ p2,
               Arg.withExpr (Expr.ident t) arg' :: rest')
@@ -8407,7 +8475,7 @@ def Args.anfHoist
             -- name a temp type; the downstream lowering will still fail closed
             -- rather than inventing an ill-typed binding.
             (c2, p1 ++ p2, arg' :: rest')
-termination_by fuel _ _ => fuel
+termination_by fuel _ _ _ => fuel
 
 def Exprs.anfHoist
     (functions freeFunctions : List FunctionDecl) (env : TypeEnv)
@@ -8541,7 +8609,15 @@ def Stmt.anfNormalizeSelf?
       if pre.isEmpty then none else done pre (Stmt.expr e')
   | Stmt.varDecl bindings (some e) =>
       let (_, pre, e') := hoist e
-      if pre.isEmpty then none else done pre (Stmt.varDecl bindings (some e'))
+      if pre.isEmpty then none else
+        let init :=
+          match bindings, Expr.abiTyWithEnv? (anfPreludeTypeEnv env pre) e' with
+          | [{ ty := some target@(Ty.user _), .. }], some source@(Ty.user _) =>
+              -- The checked source permits a contract-to-base conversion. Make
+              -- that conversion explicit after separating the call result.
+              if source == target then e' else Expr.call (.typeName target) [.positional e']
+          | _, _ => e'
+        done pre (Stmt.varDecl bindings (some init))
   | Stmt.ifElse c t e =>
       let (_, pre, c') := hoist c
       if pre.isEmpty then none else done pre (Stmt.ifElse c' t e)
@@ -8559,6 +8635,60 @@ def Stmt.anfNormalizeSelf?
   | Stmt.revertCall e =>
       let (_, pre, e') := hoist e
       if pre.isEmpty then none else done pre (Stmt.revertCall e')
+  | _ => none
+
+/-- Snapshot the scalar components of a tuple return in source order when an
+    external call in a component needs a statement prelude. -/
+def Stmt.anfNormalizeExternalTupleReturn?
+    (structEnv : StructEnv) (functions freeFunctions : List FunctionDecl)
+    (env : TypeEnv) (externalCallKindEnv : ExternalCallKindEnv)
+    (storageNames : List Name) (returnTys : List Ty) (items : List TupleItem) :
+    Option Stmt := do
+  if returnTys.length != items.length || returnTys.any (fun ty => (Ty.anfHoistLocation? ty).isSome)
+    then none else some ()
+  let step := fun (acc : Nat × Bool × List Stmt × List TupleItem) (component : Ty × TupleItem) => do
+    let (counter, foundExternal, preceding, outputs) := acc
+    let (ty, item) := component
+    let .value expr := item | none
+    let (next, prelude, value) :=
+      Expr.anfHoist functions freeFunctions env externalCallKindEnv storageNames anfHoistFuel counter expr
+    let hasExternal := prelude.any fun stmt =>
+      match stmt with
+      | .varDecl _ (some (.call (.member ..) _))
+      | .varDecl _ (some (.callWithOptions (.member ..) _ _)) => true
+      | _ => false
+    -- Downstream call lowering can allocate its own ANF locals in this block.
+    let temp := "_sol_tuple_return_" ++ toString next
+    let decl := Stmt.varDecl [{ name := some temp, ty := some ty }] (some value)
+    some (next + 1, foundExternal || hasExternal, preceding ++ prelude ++ [decl],
+      outputs ++ [.value (.ident temp)])
+  let (_, foundExternal, prelude, outputs) ← (returnTys.zip items).foldlM step (0, false, [], [])
+  if !foundExternal then none else
+    some (Stmt.annotateAbi env (Stmt.resolveStructs structEnv env
+      (Stmt.block (prelude ++ [Stmt.returnValues (some (.tuple outputs))]))))
+
+/-- Normalize a tuple-valued member call while capturing the receiver before
+    hoisted argument effects. The tuple assignment itself remains after the call. -/
+def Expr.anfHoistExternalTupleCall?
+    (functions freeFunctions : List FunctionDecl) (env : TypeEnv)
+    (externalCallKindEnv : ExternalCallKindEnv) (storageNames : List Name)
+    (receiver : Expr) (name : Name) (args : List Arg) : Option (List Stmt × Expr) := do
+  let (next, receiverPrelude, target) :=
+    Expr.anfHoist functions freeFunctions env externalCallKindEnv storageNames anfHoistFuel 0 receiver
+  let (_, argPrelude, args') :=
+    Args.anfHoist functions freeFunctions env externalCallKindEnv storageNames anfHoistFuel next [] args
+  if receiverPrelude.isEmpty && argPrelude.isEmpty then none else some ()
+  let receiverEnv := anfPreludeTypeEnv env receiverPrelude
+  let some ty@(Ty.user _) := Expr.abiTyWithEnv? receiverEnv target | none
+  let targetName := "_sol_tuple_receiver_"
+  let capture := Stmt.varDecl [{ name := some targetName, ty := some ty }] (some target)
+  let prelude := receiverPrelude ++ [capture] ++ argPrelude
+  let callEnv := anfPreludeTypeEnv env prelude
+  let call := Expr.call (Expr.member (.ident targetName) name) args'
+  let returns ← Expr.externalCallDeclaredReturnTysWithKindEnv? storageNames callEnv
+    externalCallKindEnv (Expr.annotateAbi callEnv call)
+  match returns with
+  | _ :: _ :: _ => some (prelude, call)
   | _ => none
 
 end SolidCore.Solidity.Executable

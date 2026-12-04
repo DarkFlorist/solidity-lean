@@ -2485,7 +2485,7 @@ private def ContractDecl.toCoreFromOrdersWithConstructor? (allContracts : List C
           let fd ←
             FunctionDecl.toCore?
               [] constants externalCallKindTypeEnv allContracts
-              sourceUsingDecls [] [] sourceFunctions fn
+              sourceUsingDecls [] libraryHelpers sourceFunctions fn
               (superFunctions := []) (contractName? := none)
               (baseNames := []) (externalCallKindEnv := externalCallKindEnv)
               (eventArgEnv := eventArgEnv) (errorArgEnv := errorArgEnv)

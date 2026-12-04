@@ -77,4 +77,10 @@ private def expected (signature : String) : List Nat :=
   [Value.word 1] (expected "first(uint256)"))
 #guard isOkTrue (Examples.checkedOwnCallBytesMatches 4096 C "run" State.empty
   [Value.word 0] (expected "second(uint256)"))
+-- A declared token method shares its name with the payable address builtin.
+#guard match Executable.Expr.functionPointerSelectorCore? []
+    (.member (.ident "token") "transfer") [.address false, .uint 256] with
+  | some (.word selector) => selector == 0xa9059cbb
+  | _ => false
+
 end SolidCore.Solidity.Witness.EncodeCallConditional

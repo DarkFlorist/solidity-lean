@@ -10036,6 +10036,10 @@ def exprIsCompileTimeConstant (env : CheckEnv) :
   | Solidity.Expr.ident name => env.isConstantName name
   | Solidity.Expr.typeName _ => true
   | Solidity.Expr.member
+      (Solidity.Expr.member (Solidity.Expr.typeName _) _) "selector" => true
+  | Solidity.Expr.member
+      (Solidity.Expr.member (Solidity.Expr.ident "this") _) "selector" => true
+  | Solidity.Expr.member
       (Solidity.Expr.typeName _) _ => true
   | Solidity.Expr.member _ _ => false
   | Solidity.Expr.index base index =>
@@ -11306,8 +11310,9 @@ def checkStmt (env : CheckEnv) :
         ((Parameters.namedTypes returns).map Prod.fst)
       let checked ← checkTryTarget env expr
       -- #107: returns-clause types must EXACTLY EQUAL the callee return types
-      -- (solc error 6509), not merely be implicitly convertible.
-      checked.expectExactlyEqualToTys (Parameters.tys returns)
+      -- (solc error 6509). An omitted clause discards the return values.
+      unless returns.isEmpty do
+        checked.expectExactlyEqualToTys (Parameters.tys returns)
       let successEnv :=
         (env.extendVarsWithStorageRefs
         (Parameters.namedTypeStorageRefs env.types returns)).extendDataLocations
@@ -11341,6 +11346,54 @@ def checkStmt (env : CheckEnv) :
       Except.ok { source := stmt }
   | Solidity.Stmt.inlineAssembly _ =>
       Except.error (TypeError.unsupported "inline assembly")
+  | stmt@(Solidity.Stmt.inlineYul assembly) => do
+      for (name, index) in assembly.externals.zipIdx do
+        let supported :=
+          if assembly.storageSlots.contains index then env.isLocalStorageRef name
+          else if assembly.memoryStructs.contains index then
+            env.lookupLocalDataLocation? name == some .memory &&
+              (match env.lookupVar? name with
+              | some (.user path) => (env.types.lookupStruct? path).isSome
+              | some (.struct ..) => true
+              | _ => false)
+          else if assembly.calldataPointers.contains index then
+            env.lookupLocalDataLocation? name == some .calldata && !assembly.writesExternal index &&
+              (match env.lookupVar? name with
+              | some (.user _) | some (.array _ (some _)) => true
+              | _ => false)
+          else match env.lookupVar? name with
+          | some (.uint 256) => true
+          | some (.uint bits) => assembly.writesCanonicalUint index bits
+          | some .bool => assembly.writesCanonicalBool index
+          | some .bytes | some (.array _ none) =>
+              env.lookupLocalDataLocation? name == some .memory && !assembly.writesExternal index
+          | some (.address _) => assembly.writesCanonicalAddress index
+          | some (.bytesN 32) | some (.fixedBytes 32) => true
+          | some (.user path) =>
+              (env.types.lookupContract? path).isSome && !assembly.writesExternal index
+          | _ => false
+        require (env.isLocalName name && supported)
+          (TypeError.unsupported ("unsupported inline Yul local binding: " ++ name))
+      require (assembly.storageSlots.all (· < assembly.externals.length) &&
+          assembly.storageSlots.eraseDups.length == assembly.storageSlots.length &&
+          assembly.storageSlotReads.all assembly.storageSlots.contains)
+        (TypeError.unsupported "invalid inline Yul storage bindings")
+      require (assembly.calldataPointers.all (fun index =>
+          index < assembly.externals.length && !assembly.storageSlots.contains index))
+        (TypeError.unsupported "invalid inline Yul calldata bindings")
+      require (assembly.memoryStructs.all (fun index =>
+          index < assembly.externals.length && !assembly.storageSlots.contains index &&
+            !assembly.calldataPointers.contains index))
+        (TypeError.unsupported "invalid inline Yul memory struct bindings")
+      require (assembly.externals.eraseDups.length == assembly.externals.length)
+        (TypeError.unsupported "duplicate inline Yul binding")
+      if assembly.hostEffect == 2 then
+        requireCallMutabilityAllowed env .nonpayable
+      else if assembly.hostEffect == 1 then
+        requireCallMutabilityAllowed env .view
+      match assembly.check with
+      | .ok _ => Except.ok { source := stmt }
+      | .error error => Except.error (TypeError.unsupported ("inline Yul: " ++ reprStr error))
   | stmt@Solidity.Stmt.modifierPlaceholder => do
       require env.inModifier TypeError.modifierPlaceholderOutsideModifier
       require (!env.inUnchecked) (TypeError.unsupported
@@ -13643,6 +13696,12 @@ def Stmt.pointerReturnFlowFuel :
   | fuel + 1, env, requirements, placeholder, assigned,
       Solidity.Stmt.unchecked body =>
       Stmt.pointerReturnFlowFuel fuel env requirements placeholder assigned body
+  | _ + 1, _, requirements, _, assigned, Solidity.Stmt.inlineYul assembly =>
+      let unsafeRead := assembly.readStorageSlotNames.any fun name =>
+        requirements.named.contains name && !assigned.contains name
+      let assigned := assembly.definitelyAssignedSlots.foldl PointerReturnAssigned.add assigned
+      { normal? := if assembly.alwaysReverts then none else some assigned
+        unsafeReturn := unsafeRead }
   | _ + 1, _, _, _, _, Solidity.Stmt.inlineAssembly _ =>
       { unsafeReturn := true }
   | fuel + 1, env, requirements, placeholder, assigned,
@@ -13781,6 +13840,7 @@ def Stmt.revertFlowFuel :
       else
         (true, false)
   | _ + 1, _, Solidity.Stmt.revertCall _ => (false, false)
+  | _ + 1, _, Solidity.Stmt.inlineYul assembly => (!assembly.alwaysReverts, false)
   | _ + 1, _, Solidity.Stmt.returnValues _ => (false, true)
   | fuel + 1, arNames,
       Solidity.Stmt.ifElse _ thenBranch (some elseBranch) =>
@@ -14087,6 +14147,11 @@ def Stmt.pointerLocalFlowFuel :
   | fuel + 1, name, assigned,
       Solidity.Stmt.unchecked body =>
       Stmt.pointerLocalFlowFuel fuel name assigned body
+  | _ + 1, name, assigned, Solidity.Stmt.inlineYul assembly =>
+      let unsafeRead := assembly.readStorageSlotNames.contains name && !assigned.contains name
+      let assigned := assembly.definitelyAssignedSlots.foldl PointerReturnAssigned.add assigned
+      { normal? := if assembly.alwaysReverts then none else some assigned
+        unsafeReturn := unsafeRead }
   | _ + 1, _, _, Solidity.Stmt.inlineAssembly _ =>
       { unsafeReturn := true }
   | _ + 1, _, assigned, Solidity.Stmt.modifierPlaceholder =>

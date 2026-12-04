@@ -671,6 +671,11 @@
       "expect": "Except.ok true"
      },
      {
+      "label": "importedNestedLibraryCallsInFreeFunction",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.FreeFnNestedArg.importedSourceUnit \"FreeFnNestedArgHarnessTarget\" \"runLibrary\" SolidCore.Solidity.Source.State.empty [SolidCore.Solidity.Source.Value.word 5] 8",
+      "expect": "Except.ok true"
+     },
+     {
       "label": "importedFreeNestedInMemberArg",
       "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.FreeFnNestedArg.importedSourceUnit \"FreeFnNestedArgHarnessTarget\" \"runMember\" SolidCore.Solidity.Source.State.empty [SolidCore.Solidity.Source.Value.word 5] 110",
       "expect": "Except.ok true"
@@ -712,6 +717,11 @@
       "label": "importedContractAccepted",
       "expr": "SolidCore.Solidity.SolcAstImport.TupleLhsIndexCall.importedContractAccepted",
       "expect": "true"
+     },
+     {
+      "label": "nestedArgumentsPrecedeTupleTargetIndex",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.TupleLhsIndexCall.importedSourceUnit \"TupleLhsIndexCallHarnessTarget\" \"runNestedArguments\" SolidCore.Solidity.Source.State.empty [] 3457",
+      "expect": "Except.ok true"
      },
      {
       "label": "importedArrayIndexCall",
@@ -1686,6 +1696,91 @@
       "label": "importedContractAccepted",
       "expr": "SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedContractAccepted",
       "expect": "true"
+     },
+     {
+      "label": "checkedExecutable",
+      "expr": "(SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\").isOk",
+      "expect": "true"
+     },
+     {
+      "label": "tupleAssignmentReturns",
+      "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"tupleAssign\") SolidCore.Solidity.Source.State.empty [] with | .ok (.returned _ [.word 3, .word 6]) => true | _ => false)",
+      "expect": "true"
+     },
+     {
+      "label": "discardedCallEvaluatesConvertedReceiverFirst",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"discardCallWithConvertedReceiver\" SolidCore.Solidity.Source.State.empty [] 12",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "negativeIntegerLiteralUsesSignedOverload",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"negativeLiteralOverload\" SolidCore.Solidity.Source.State.empty [] 2",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "explicitIntegerLiteralTypeKeepsOverload",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"explicitLiteralType\" SolidCore.Solidity.Source.State.empty [] 2",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "stringLiteralUsesDeclaredBytesParameter",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"stringLiteralAsCallBytes\" SolidCore.Solidity.Source.State.empty [] 2",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "widenedConditionalArgumentUsesDeclaredSelector",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"widenedConditionalArgument\" SolidCore.Solidity.Source.State.empty [.word 0] 307",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "nestedCallUsesDeclaredIntegerTypeForLiteral",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"narrowLiteralCall\" SolidCore.Solidity.Source.State.empty [.word 0] 17",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "convertsConcreteCallResultToDeclaredInterface",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"checkImplicitContractResult\" SolidCore.Solidity.Source.State.empty [] 5",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "readsExternalStructFieldWithoutBreakingShortCircuit",
+      "expr": "(do\n  let unit := SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit\n  let disabled \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 unit \"ExtcallBinaryHarnessTarget\" \"checkCallResultField\" SolidCore.Solidity.Source.State.empty [.word 0] 0\n  let enabled \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 unit \"ExtcallBinaryHarnessTarget\" \"checkCallResultField\" SolidCore.Solidity.Source.State.empty [.word 1] 34\n  Except.ok (disabled && enabled))",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "tupleAssignmentEvaluatesNestedArgumentsInOrder",
+      "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"tupleAssignNestedArguments\") SolidCore.Solidity.Source.State.empty [] with | .ok (.returned _ [.word 1, .word 34]) => true | _ => false)",
+      "expect": "true"
+     },
+     {
+      "label": "tupleReturnEvaluatesComponentsInOrder",
+      "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"tupleReturnOrder\") SolidCore.Solidity.Source.State.empty [] with | .ok (.returned _ [.word 0, .word 3, .word 34]) => true | _ => false)",
+      "expect": "true"
+     },
+     {
+      "label": "conditionalTupleAssignmentReturns",
+      "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"tupleAssignConditional\") SolidCore.Solidity.Source.State.empty [.word 0] with | .ok (.returned _ [.word 9, .word 12]) => true | _ => false)",
+      "expect": "true"
+     },
+     {
+      "label": "chainedReceiverPrecedesArgument",
+      "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"receiverBeforeArgument\") SolidCore.Solidity.Source.State.empty [] with | .ok (.returned _ [.word 12]) => true | _ => false)",
+      "expect": "true"
+     },
+     {
+      "label": "castReceiverPrecedesArgument",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"castReceiverBeforeArgument\" SolidCore.Solidity.Source.State.empty [] 12",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "conditionalReturnSkipsExternalCall",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"returnConditional\" SolidCore.Solidity.Source.State.empty [.word 1, .word 1] 0",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "conditionalReturnUsesExternalCall",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"returnConditional\" SolidCore.Solidity.Source.State.empty [.word 0, .word 0] 3",
+      "expect": "Except.ok true"
      }
     ]
    }
@@ -2312,6 +2407,11 @@
       "label": "commonTypecheckerTryCatchStaticDiscipline",
       "expr": "SolidCore.Solidity.TypeCheck.Examples.tryCatchStaticDisciplineMatches",
       "expect": "true"
+     },
+     {
+      "label": "discardedResultStillRequiresValidAbi",
+      "expr": "(do\n  let output \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedHighLevelExternalWordOutput 5\n  let contract \u2190 SolidCore.Solidity.TypeCheck.CheckedInput.contract\n    SolidCore.Solidity.SolcAstImport.TryCatch.importedSourceUnit \"TryCatchHarnessCaller\"\n  let invoke := fun bytes => do\n    let response \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedHighLevelExternalResult\n      .staticcall \"ok(uint256)\" [.uint256] [.word 4] bytes\n    SolidCore.Solidity.TypeCheck.CheckedContract.callFunctionWithContextUnderResponder 64\n      (SolidCore.Solidity.Source.responderOfResults [response] []) contract \"discardResultWithoutTry\"\n      { contract.core.context with accountCodes := [(0xbeef, [1])] }\n      SolidCore.Solidity.Source.State.empty [.word 0xbeef]\n  let valid \u2190 invoke output\n  let malformed \u2190 invoke []\n  match valid, malformed with\n  | .returned _ [.word 9], .reverted _ _ => Except.ok true\n  | _, _ => Except.ok false)",
+      "expect": "Except.ok true"
      },
      {
       "label": "importedTrySuccess",
@@ -11614,6 +11714,11 @@
       "label": "importedLibStorageReturnUseAccepted",
       "expr": "SolidCore.Solidity.SolcAstImport.LibStorageReturnUse.importedContractAccepted",
       "expect": "true"
+     },
+     {
+      "label": "importedNestedArgumentPreservesStorageReference",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.LibStorageReturnUse.importedSourceUnit \"LibStorageReturnUseHarness\" \"writeWithNestedArgument\" SolidCore.Solidity.Source.State.empty [.word 42] 86",
+      "expect": "Except.ok true"
      },
      {
       "label": "importedLibStorageReturnUseRoundtrip",

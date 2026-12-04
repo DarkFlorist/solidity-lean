@@ -16,6 +16,15 @@ library L {
     function ref(S storage s) internal pure returns (S storage) {
         return s;
     }
+
+    function next(uint256 value) internal pure returns (uint256) {
+        return value + 1;
+    }
+
+    function write(S storage s, uint256 value) internal returns (uint256) {
+        s.x = value;
+        return value;
+    }
 }
 
 contract LibStorageReturnUseHarness {
@@ -35,5 +44,10 @@ contract LibStorageReturnUseHarness {
     function writeReadStruct(uint256 v) external returns (uint256) {
         L.ref(s).x = v;
         return L.ref(s).x;
+    }
+
+    function writeWithNestedArgument(uint256 v) external returns (uint256) {
+        uint256 written = L.write(s, L.next(v));
+        return s.x + written;
     }
 }

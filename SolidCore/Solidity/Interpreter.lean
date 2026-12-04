@@ -6,6 +6,7 @@ import SolidCore.Solidity.Shared.Log
 import SolidCore.Solidity.Shared.Precompile
 import SolidCore.Solidity.Keccak
 import SolidCore.Solidity.Interaction
+import SolidCore.Solidity.InlineYul
 
 namespace SolidCore
 namespace Solidity
@@ -122,6 +123,8 @@ inductive AbiCleanup where
       etc.); only `memory` params carry this wrapper. `AbiCleanup.lazyParamValue`
       falls through to its eager `accepts`-based case for this constructor. -/
   | memoryEager : AbiCleanup -> AbiCleanup
+  /-- Provenance of an aggregate view in the current call frame. -/
+  | calldataPointer : Nat -> AbiCleanup
   deriving Repr
 
 /-- Storage layout of a state variable (or of the slot a storage POINTER is
@@ -350,6 +353,7 @@ def listGet? {α : Type} : List α -> Nat -> Option α
 inductive ExceptionalHalt where
   | invalidOpcode
   | outOfGas
+  | returndataOutOfBounds
   deriving Repr, BEq
 
 inductive RevertData where
@@ -420,7 +424,7 @@ def RevertData.fromRawBytes (bytes : List Byte) : RevertData :=
 mutual
 
 def AbiCleanup.accepts : AbiCleanup -> Value -> Bool
-  | AbiCleanup.none, _ => true
+  | AbiCleanup.none, _ | AbiCleanup.calldataPointer _, _ => true
   | AbiCleanup.uint bits, Value.word value =>
       0 < bits && bits <= 256 && SolidCore.Solidity.Shared.norm value < 2 ^ bits
   | AbiCleanup.int bits, Value.int value =>
@@ -1102,6 +1106,8 @@ structure State where
   storage : StorageMap
   -- Explicit deployment bytes returned by source-level constructor assembly.
   constructorOutput? : Option (List Byte) := none
+  /-- Raw output of the last successful source-level message call, when it used Yul return. -/
+  rawReturnData? : Option (List Byte) := none
   transient : StorageMap := {}
   immutables : ImmutableMap := {}
   selfdestructs : List (Word × Word) := []
@@ -1269,11 +1275,20 @@ structure Runtime where
   state : State
   locals : LocalEnv
   memory : MemoryMap := {}
+  /-- Byte addresses assigned at allocation, keyed by memory reference ID. -/
+  memoryAddresses : List (Nat × Nat) := []
   nextMemory : Nat := 0
   nextMemoryByte : Nat := 0x80
   /-- Bytes in the current EVM frame's 0x00..0x3f scratch area. Missing
       trailing bytes are zero. Internal calls share this frame. -/
   scratch : List Byte := []
+  yulTemporaryMemory : List (Nat × Byte) := []
+  /-- Flat Solidity structs sharing the native Yul byte memory. -/
+  yulStructLayouts : List (Nat × List Ty) := []
+  yulStructSnapshots : List (Nat × List Byte) := []
+  /-- Bytes beyond a typed array’s logical length after an inline Yul write. -/
+  yulBytesTails : List (Nat × List Byte) := []
+  returndata : List Byte := []
   deriving Repr
 
 def Runtime.loadScratchWord (runtime : Runtime) (offset : Nat) : Word :=
@@ -1312,7 +1327,11 @@ def Runtime.recordExternalInteraction
   -- arrives through `adoptWorld`. Balance flows ONLY through adoption; this
   -- helper only records the interaction transcript (not world-observable, so
   -- it does not touch `worldMutatedSinceAdoption`).
+  let returndata := match interaction with
+    | .lowLevelCall result => result.output
+    | .contractCreation result => if result.success then [] else result.output
   { runtime with
+    returndata
     state :=
       { runtime.state with
         externalInteractions :=
@@ -1334,10 +1353,14 @@ def Runtime.loadMemory? (runtime : Runtime) (id : Nat) : Option Value :=
 def Runtime.allocMemory (runtime : Runtime) (value : Value) :
     Runtime × Value :=
   let id := runtime.nextMemory
+  let endAddress := runtime.nextMemoryByte + value.memoryAllocationBytes
   ( { runtime with
       memory := MemoryMap.insertLoop runtime.memory id value
+      memoryAddresses := (id, runtime.nextMemoryByte) :: runtime.memoryAddresses
       nextMemory := id + 1
-      nextMemoryByte := runtime.nextMemoryByte + value.memoryAllocationBytes }
+      nextMemoryByte := endAddress
+      yulTemporaryMemory := runtime.yulTemporaryMemory.filter fun (address, _) =>
+        address < runtime.nextMemoryByte || endAddress ≤ address }
   , Value.memoryRef id )
 
 def Runtime.derefMemoryValue (runtime : Runtime) (value : Value) :
@@ -1432,11 +1455,16 @@ end
 def Runtime.storeMemory? (runtime : Runtime) (id : Nat)
     (value : Value) : Option Runtime :=
   match runtime.loadMemory? id with
-  | some _ =>
+  | some oldValue =>
       let (runtime', storedValue) := runtime.memoryStoredValue value
+      let keepTail := match oldValue, storedValue with
+        | .bytes before, .bytes after => before.length == after.length
+        | _, _ => false
       some
         { runtime' with
-          memory := MemoryMap.insertLoop runtime'.memory id storedValue }
+          memory := MemoryMap.insertLoop runtime'.memory id storedValue
+          yulBytesTails := if keepTail then runtime'.yulBytesTails
+            else runtime'.yulBytesTails.filter (·.1 != id) }
   | none => none
 
 def Runtime.memoryStoreValue (runtime : Runtime) (value : Value) :
@@ -7410,6 +7438,23 @@ def Expr.listEvalFuel : List Expr -> Nat
 
 end
 
+private def Value.isCalldataAggregatePointer : Value → Bool
+  | .abiLazy (.calldataPointer _) _ => true
+  | _ => false
+
+private def Runtime.derefIndexContainer (runtime : Runtime) (value : Value) :
+    Except RevertData Value :=
+  match value with
+  | .dynamicArray values =>
+      if values.any Value.isCalldataAggregatePointer then pure value
+      else runtime.derefMemoryValue value
+  | _ => runtime.derefMemoryValue value
+
+private def Runtime.derefIndexResult (runtime : Runtime) (value : Value) :
+    Except RevertData Value :=
+  if value.isCalldataAggregatePointer then pure value
+  else runtime.derefMemoryValue value
+
 mutual
 
 def Expr.evalFuel (fuel : Nat)
@@ -8174,9 +8219,9 @@ def Expr.evalFuel (fuel : Nat)
                         | [baseValue, indexValue] => do
                             let indexWord ← indexValue.expectWord
                             let baseValue ←
-                              runtime'.derefMemoryValue baseValue
+                              runtime'.derefIndexContainer baseValue
                             let value ← baseValue.index? indexWord
-                            let value ← runtime'.derefMemoryValue value
+                            let value ← runtime'.derefIndexResult value
                             pure (value, runtime')
                         | _ => throw <| SolidityFailure.revert RevertData.typeMismatch
                 | _ =>
@@ -8186,9 +8231,9 @@ def Expr.evalFuel (fuel : Nat)
                     match values with
                     | [baseValue, indexValue] => do
                         let indexWord ← indexValue.expectWord
-                        let baseValue ← runtime'.derefMemoryValue baseValue
+                        let baseValue ← runtime'.derefIndexContainer baseValue
                         let value ← baseValue.index? indexWord
-                        let value ← runtime'.derefMemoryValue value
+                        let value ← runtime'.derefIndexResult value
                         pure (value, runtime')
                     | _ => throw <| SolidityFailure.revert RevertData.typeMismatch
           | Expr.slice base start stop => do
@@ -8837,6 +8882,8 @@ inductive ScratchWrite where
 inductive Stmt where
   | scratchWrite : ScratchWrite -> Nat -> Expr -> Stmt
   | skip : Stmt
+  | inlineYul (assembly : InlineYul.Block) (slotLayouts : List (Nat × StorageLayout) := [])
+      (memoryLayouts : List (Nat × List Ty) := []) : Stmt
   | block : List Stmt -> Stmt
   | varDecl : Ty -> String -> Option Expr -> Stmt
   | memoryVarDecl : Ty -> String -> Option Expr -> Stmt
@@ -9417,6 +9464,7 @@ def Stmt.normalizeStorageValueUses : Stmt -> Stmt
   | Stmt.selfdestruct expr =>
       Stmt.selfdestruct
         (Expr.normalizeStorageValueUses StoragePosition.pointerUse expr)
+  | Stmt.inlineYul assembly slots structs => Stmt.inlineYul assembly slots structs
   | Stmt.checked stmt => Stmt.checked stmt.normalizeStorageValueUses
   | Stmt.unchecked stmt => Stmt.unchecked stmt.normalizeStorageValueUses
 
@@ -9450,6 +9498,7 @@ inductive Result where
   | normal : Runtime -> Result
   | returned : Runtime -> List Value -> Result
   | constructorReturned : Runtime -> List Byte -> Result
+  | rawReturned : Runtime -> List Byte -> Result
   | selfdestructed : Runtime -> Result
   | reverted : Runtime -> RevertData -> Result
   | broke : Runtime -> Result
@@ -9487,6 +9536,7 @@ def Result.mapRuntime (f : Runtime -> Runtime) : Result -> Result
   | Result.normal runtime => Result.normal (f runtime)
   | Result.returned runtime values => Result.returned (f runtime) values
   | Result.constructorReturned r bytes => Result.constructorReturned (f r) bytes
+  | Result.rawReturned r bytes => Result.rawReturned (f r) bytes
   | Result.selfdestructed runtime => Result.selfdestructed (f runtime)
   | Result.reverted runtime data => Result.reverted (f runtime) data
   | Result.broke runtime => Result.broke (f runtime)
@@ -9496,6 +9546,7 @@ def Result.runtime : Result -> Runtime
   | Result.normal runtime => runtime
   | Result.returned runtime _ => runtime
   | Result.constructorReturned r _ => r
+  | Result.rawReturned r _ => r
   | Result.selfdestructed runtime => runtime
   | Result.reverted runtime _ => runtime
   | Result.broke runtime => runtime
@@ -9524,6 +9575,11 @@ def BindingDecl.bindArgs? :
 def Runtime.withFrame (runtime : Runtime) (frame : Frame) : Runtime :=
   { runtime with locals := frame :: runtime.locals }
 
+private def Runtime.appendEvent (runtime : Runtime) (event : Event) : Runtime :=
+  { runtime with state := { runtime.state with
+      events := SolidCore.Solidity.Shared.Log.append runtime.state.events event
+      worldMutatedSinceAdoption := true } }
+
 def Runtime.emitEvent (context : Context)
     (runtime : Runtime) (name : String) (values : List Value) :
     Except RevertData Runtime :=
@@ -9547,11 +9603,7 @@ def Runtime.emitEvent (context : Context)
     return { name, indexed := encoded.indexedValues, data := encoded.dataValues, topics := encoded.topics, dataBytes := encoded.dataBytes }
   match event? with
   | some event =>
-      Except.ok
-        { runtime with
-          state := { runtime.state with
-            events := SolidCore.Solidity.Shared.Log.append runtime.state.events event
-            worldMutatedSinceAdoption := true } }
+      Except.ok (runtime.appendEvent event)
   | none => Except.error RevertData.typeMismatch
 
 def externalErrorSelector : Word := 0x08c379a0
@@ -9905,6 +9957,7 @@ def internalCallFinish (fn : InternalFunction) (targets : List String)
           internalCallAssign { r with locals := savedLocals } targets values
       | Except.error err => pure (Result.reverted r err)
   | Result.constructorReturned r bytes => pure (.constructorReturned r bytes)
+  | Result.rawReturned r bytes => pure (.rawReturned r bytes)
   | Result.selfdestructed r =>
       -- Halts the whole external frame; propagate until the entry
       -- `callBodyResult` maps it to `returned []`.
@@ -9919,6 +9972,298 @@ def internalCallFinish (fn : InternalFunction) (targets : List String)
   | Result.continued r =>
       pure (Result.reverted r RevertData.typeMismatch)
 
+private def inlineYulHost (context : Context) : InlineYul.Host (StateT Runtime SolI) :=
+  { gas := fun runtime => do
+      let gas ← emitGasleft
+      pure (gas, runtime)
+    address := context.self
+    calldata := context.calldata
+    call := fun request runtime => do
+      let target := request.target % (2 ^ 160)
+      let gas := some request.gas
+      let (call, state) ← match request.kind with
+        | .staticcall =>
+            emitLowLevelCall context runtime.state .staticcall target request.input 0 gas
+        | .delegatecall =>
+            emitLowLevelCall context runtime.state .delegatecall target request.input 0 gas
+        | .call value =>
+            if context.construction then
+              emitLowLevelCall context runtime.state .call target request.input value gas
+            else
+              selfDispatchCall context runtime.state .call target request.input value gas
+      let updated := { runtime with state }
+      pure ({ success := call.success, output := call.output },
+        updated.recordExternalInteraction (.lowLevelCall call))
+    code := fun address runtime =>
+      pure (runtime.state.envAccountCode context (address % (2 ^ 160)), runtime)
+    create := fun request runtime => do
+      let (created, state) ← emitContractCreation context runtime.state
+        "#yul.create" request.initCode request.value request.salt?
+      let updated := { runtime with state }
+      let response : InlineYul.CreateResponse :=
+        { address := if created.success then created.address % (2 ^ 160) else 0
+          returndata := if created.success then [] else created.output }
+      pure (response, updated.recordExternalInteraction (.contractCreation created))
+    log := fun topics bytes runtime => do
+      let data := Value.bytes bytes
+      let event : Event :=
+        { name := "#yul.log" ++ toString topics.length
+          indexed := topics.map Value.word
+          data := [data]
+          topics
+          dataBytes := bytes }
+      pure ((), runtime.appendEvent event) }
+
+private def inlineYulBinding (runtime : Runtime) (name : String) :
+    Except RevertData (Word × Option (Nat × Nat × List Byte)) := do
+  let value ← match runtime.lookupLocal? name with
+    | some value => value.forceAbiLazy
+    | none => .error .typeMismatch
+  match value with
+  | .memoryRef id =>
+      match runtime.memoryAddresses.lookup id, runtime.loadMemory? id with
+      | some address, some (.bytes bytes) =>
+          let tail := (runtime.yulBytesTails.lookup id).getD
+            (List.replicate (memoryRoundUpWord bytes.length - bytes.length) 0)
+          let encoded := wordToBytesBE wordBytes bytes.length ++ bytes ++ tail
+          -- A later Solidity allocation may reuse the padding reclaimed by Yul.
+          let limit := runtime.memoryAddresses.foldl
+            (fun limit (_, start) => if address < start then min limit (start - address) else limit)
+            encoded.length
+          let encoded := encoded.take limit
+          pure (address, some (id, address, encoded))
+      | some address, some (.dynamicArray values) =>
+          -- Expose only the length word. Array elements remain typed memory objects.
+          pure (address, some (id, address, wordToBytesBE wordBytes values.length))
+      | _, _ => .error .typeMismatch
+  | value => pure (← value.expectWord, none)
+
+private def persistYulAllocation (memory : InlineYul.Memory) (runtime : Runtime)
+    (binding : Nat × Nat × List Byte) : Option Runtime := do
+  let (id, address, before) := binding
+  let encoded ← memory.allocated.lookup address
+  if encoded == before then
+    pure runtime
+  else
+    let size := bytesToWordBE (encoded.take wordBytes)
+    match runtime.loadMemory? id with
+    | some (.bytes _) =>
+        let payload := encoded.drop wordBytes
+        if size > payload.length then none
+        else some { runtime with
+          memory := MemoryMap.insertLoop runtime.memory id (.bytes (payload.take size))
+          yulBytesTails := (id, payload.drop size) :: runtime.yulBytesTails.filter (·.1 != id) }
+    | some (.dynamicArray values) =>
+        if size > values.length then none
+        else some { runtime with
+          memory := MemoryMap.insertLoop runtime.memory id (.dynamicArray (values.take size)) }
+    | _ => none
+
+private def Runtime.acceptsYulFreePointer (runtime : Runtime) (pointer : Nat) : Bool :=
+  runtime.memoryAddresses.all fun (id, address) =>
+    match runtime.loadMemory? id with
+    | some (.bytes bytes) => address + wordBytes + bytes.length ≤ pointer
+    | some value => address + value.memoryAllocationBytes ≤ pointer
+    | none => false
+
+private def Ty.isYulMemoryReferenceField : Ty → Bool
+  | .bytesCalldata | .dynamicArray _ | .fixedArray .. | .tuple _ => true
+  | _ => false
+
+def Ty.isYulMemoryStructField : Ty → Bool
+  | .uint256 | .int256 | .bool | .address | .fixedBytes _ => true
+  | ty => ty.isYulMemoryReferenceField
+
+private def Runtime.registerYulStruct (runtime : Runtime) (name : String)
+    (fields : List Ty) : Option Runtime :=
+  if !fields.all Ty.isYulMemoryStructField then none
+  else
+    match runtime.lookupLocal? name with
+    | some (.memoryRef id) =>
+        some { runtime with yulStructLayouts :=
+          (id, fields) :: runtime.yulStructLayouts.filter (·.1 != id) }
+    | some (.tuple _) => some runtime
+    | _ => none
+
+private def Runtime.yulMemoryStructBytes (runtime : Runtime) (fields : List Ty)
+    (value : Value) : Option (List Byte) := do
+  let .tuple values := value | none
+  if values.length != fields.length then none
+  else
+    let words ← (fields.zip values).mapM fun (ty, value) =>
+      if ty.isYulMemoryReferenceField then do
+        let .memoryRef id := value | none
+        let address ← runtime.memoryAddresses.lookup id
+        pure (wordToBytesBE wordBytes address)
+      else abiStaticBytes? ty value
+    pure words.flatten
+
+private def Runtime.yulMemoryStructValues (runtime : Runtime) (fields : List Ty)
+    (bytes : List Byte) : Option (List Value) :=
+  fields.zipIdx.mapM fun (ty, index) => do
+    let field := (bytes.drop (wordBytes * index)).take wordBytes
+    let word := bytesToWordBE field
+    match ty with
+    | .bool => some (.word (if word == 0 then 0 else 1))
+    | .address => some (.word (word % 2 ^ 160))
+    | .fixedBytes size => some (.fixedBytes size (bytesToWordBE (field.take size)))
+    | _ =>
+        if ty.isYulMemoryReferenceField then do
+          let (id, _) ← runtime.memoryAddresses.find? (fun (_, address) => address == word)
+          let value ← runtime.loadMemory? id
+          let _ ← ty.coerceValue? value
+          some (.memoryRef id)
+        else (abiDecodeValueAtWithFuel? (Ty.abiDecodeFuel ty) bytes index ty).toOption
+
+private def Runtime.seedYulStructs (runtime : Runtime) (memory : InlineYul.Memory) :
+    Option InlineYul.Memory :=
+  runtime.yulStructLayouts.foldlM (fun memory (id, fields) => do
+    let address ← runtime.memoryAddresses.lookup id
+    let value ← runtime.loadMemory? id
+    let bytes ← runtime.yulMemoryStructBytes fields value
+    let retained := (address, bytes.length) :: memory.retainedStructs
+    let memory := { memory with retainedStructs := retained }
+    match runtime.yulStructSnapshots.lookup id with
+    | none => (memory.writeBytes address bytes).toOption
+    | some before =>
+        -- Preserve raw Yul bytes in fields Solidity has not changed since the last block.
+        (List.range fields.length).foldlM (fun memory index =>
+          let offset := wordBytes * index
+          let word := (bytes.drop offset).take wordBytes
+          if word == (before.drop offset).take wordBytes then some memory
+          else (memory.writeBytes (address + offset) word).toOption
+        ) memory
+  ) memory
+
+private def Runtime.storeYulStruct (runtime : Runtime) (id : Nat) (fields : List Ty)
+    (bytes : List Byte) : Option Runtime := do
+  let values ← runtime.yulMemoryStructValues fields bytes
+  let value := Value.tuple values
+  let snapshot ← runtime.yulMemoryStructBytes fields value
+  some { runtime with
+    memory := MemoryMap.insertLoop runtime.memory id value
+    yulStructSnapshots := (id, snapshot) :: runtime.yulStructSnapshots.filter (·.1 != id) }
+
+private def Runtime.persistYulStructs (runtime : Runtime) (memory : InlineYul.Memory) :
+    Option Runtime :=
+  runtime.yulStructLayouts.foldlM (fun current (id, fields) => do
+    let address ← current.memoryAddresses.lookup id
+    let bytes ← (memory.readBytes address (wordBytes * fields.length)).toOption
+    current.storeYulStruct id fields bytes
+  ) runtime
+
+private def Runtime.adoptYulStruct (runtime : Runtime) (memory : InlineYul.Memory)
+    (name : String) (address : Word) (fields : List Ty) : Option Runtime := do
+  if address == Shared.wordModulus then some runtime
+  else
+    match runtime.memoryAddresses.find? (fun (_, base) => base == address) with
+    | some (id, _) =>
+        let layout ← runtime.yulStructLayouts.lookup id
+        if layout == fields then runtime.assignLocalRaw? name (.memoryRef id) else none
+    | none =>
+        let size := wordBytes * fields.length
+        if address < 0x80 || memory.freePointer < address + size then none
+        else
+          let overlaps := runtime.memoryAddresses.any fun (id, base) =>
+            match runtime.loadMemory? id with
+            | some value => address < base + value.memoryAllocationBytes && base < address + size
+            | none => true
+          if overlaps then none
+          else
+            let bytes ← (memory.readBytes address size).toOption
+            let id := runtime.nextMemory
+            let updated ← runtime.storeYulStruct id fields bytes
+            let updated := { updated with
+              memoryAddresses := (id, address) :: updated.memoryAddresses
+              yulStructLayouts := (id, fields) :: updated.yulStructLayouts
+              nextMemory := id + 1 }
+            updated.assignLocalRaw? name (.memoryRef id)
+
+private def evalInlineYul (context : Context) (runtime : Runtime)
+    (assembly : InlineYul.Block) (slotLayouts : List (Nat × StorageLayout))
+    (memoryLayouts : List (Nat × List Ty)) : SolI Result := do
+  let some runtime := memoryLayouts.foldlM (fun current (index, fields) => do
+      let name ← assembly.externals[index]?
+      current.registerYulStruct name fields) runtime
+    | return .reverted runtime .typeMismatch
+  let inputs : Except RevertData _ := assembly.externals.zipIdx.mapM fun (name, index) => do
+    if assembly.storageSlots.contains index then
+      if (slotLayouts.lookup index).isNone then .error .typeMismatch
+      else if assembly.storageSlotReads.contains index then
+        match runtime.lookupStorageBase? name with
+        | some base => pure (← runtime.storageBasePathSlotValue context base [], none)
+        | none => .error .typeMismatch
+      else
+        -- A word-sized result can never equal the unwritten sentinel.
+        pure (Shared.wordModulus, none)
+    else if assembly.memoryStructs.contains index then
+      if (memoryLayouts.lookup index).isNone then .error .typeMismatch
+      else
+        match runtime.lookupLocal? name with
+        | some (.memoryRef id) =>
+            match runtime.memoryAddresses.lookup id with
+            | some address => pure (address, none)
+            | none => .error .typeMismatch
+        | some (.tuple _) => pure (Shared.wordModulus, none)
+        | _ => .error .typeMismatch
+    else if assembly.calldataPointers.contains index then
+      match runtime.lookupLocal? name with
+      | some (.abiLazy (.calldataPointer offset) _) => pure (offset, none)
+      | _ => .error .typeMismatch
+    else
+      let input ← inlineYulBinding runtime name
+      if input.2.isSome && assembly.writesExternal index then
+        .error .typeMismatch
+      else pure input
+  match inputs with
+  | .error error => pure (.reverted runtime error)
+  | .ok inputs =>
+      let allocations := inputs.filterMap Prod.snd
+      let memory : InlineYul.Memory :=
+        { scratch := runtime.scratch
+          freePointer := runtime.nextMemoryByte
+          temporary := runtime.yulTemporaryMemory
+          allocated := allocations.map Prod.snd }
+      let some memory := runtime.seedYulStructs memory
+        | return .reverted runtime .typeMismatch
+      let (outcome, updated) ← (InlineYul.runWith (inlineYulHost context)
+        assembly.body (inputs.map Prod.fst).toArray memory runtime.returndata).run runtime
+      match outcome with
+      | .error .returndataBounds => pure (.reverted updated (.exceptional .returndataOutOfBounds))
+      | .error .invalidOpcode => pure (.reverted updated (.exceptional .invalidOpcode))
+      | .error _ => pure (.reverted updated .typeMismatch)
+      | .ok (.reverted bytes) => pure (.reverted updated (RevertData.fromRawBytes bytes))
+      | .ok (.returned bytes) =>
+          if context.construction then pure (.constructorReturned updated bytes)
+          else pure (.rawReturned updated bytes)
+      | .ok (.normal outputs memory) =>
+          let writes := (assembly.externals.zip outputs.toList).zipIdx.filter
+            (fun (_, index) => assembly.writesExternal index)
+          let result : Option Runtime := do
+            let updated ← allocations.foldlM (persistYulAllocation memory)
+              { updated with scratch := memory.scratch, yulTemporaryMemory := memory.temporary }
+            let updated ← updated.persistYulStructs memory
+            if memory.freePointer != updated.nextMemoryByte &&
+                !updated.acceptsYulFreePointer memory.freePointer then none
+            else
+              let updated := { updated with nextMemoryByte := memory.freePointer }
+              writes.foldlM (fun current ((name, word), index) =>
+                match slotLayouts.lookup index with
+                | some layout =>
+                    if word == Shared.wordModulus then some current
+                    else current.assignStorageRefValue? name (.storageSlotRef word layout)
+                | none =>
+                    match memoryLayouts.lookup index with
+                    | some fields => current.adoptYulStruct memory name word fields
+                    | none =>
+                        let value := match current.lookupLocal? name with
+                          | some (.fixedBytes 32 _) => Value.fixedBytes 32 word
+                          | _ => Value.word word
+                        current.assignLocalRaw? name value) updated
+          match result with
+          | some finalRuntime => pure (.normal finalRuntime)
+          | none => pure (.reverted updated .typeMismatch)
+
 mutual
 
 def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
@@ -9928,6 +10273,7 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
   | fuel + 1 => fun stmt =>
       match stmt with
       | Stmt.skip => pure (Result.normal runtime)
+      | Stmt.inlineYul assembly slots structs => evalInlineYul context runtime assembly slots structs
       | Stmt.block body => do
           let result ← Stmt.evalList fuel table context runtime.pushScope body
           pure (result.mapRuntime Runtime.popScope)
@@ -11283,7 +11629,7 @@ def FunctionDef.callBodyResult (function : FunctionDef)
   | Result.normal runtime' =>
       match function.collectReturns runtime' with
       | Except.ok values =>
-          CallResult.returned { runtime'.state with constructorOutput? := none }
+          CallResult.returned { runtime'.state with constructorOutput? := none, rawReturnData? := none }
             (values.map Value.untagFixedBytes)
       | Except.error err =>
           CallResult.reverted state err.untagFixedBytes
@@ -11291,21 +11637,23 @@ def FunctionDef.callBodyResult (function : FunctionDef)
       if values.isEmpty then
         match function.collectReturns runtime' with
         | Except.ok namedValues =>
-            CallResult.returned { runtime'.state with constructorOutput? := none }
+            CallResult.returned { runtime'.state with constructorOutput? := none, rawReturnData? := none }
               (namedValues.map Value.untagFixedBytes)
         | Except.error err =>
             CallResult.reverted state err.untagFixedBytes
       else
         match function.coerceReturnValues runtime' values with
         | Except.ok coerced =>
-            CallResult.returned { runtime'.state with constructorOutput? := none }
+            CallResult.returned { runtime'.state with constructorOutput? := none, rawReturnData? := none }
               (coerced.map Value.untagFixedBytes)
         | Except.error err =>
             CallResult.reverted state err.untagFixedBytes
   | Result.constructorReturned r code =>
-      CallResult.returned {r.state with constructorOutput? := some code} []
+      CallResult.returned {r.state with constructorOutput? := some code, rawReturnData? := none} []
+  | Result.rawReturned r bytes =>
+      CallResult.returned {r.state with constructorOutput? := none, rawReturnData? := some bytes} []
   | Result.selfdestructed runtime' =>
-      CallResult.returned { runtime'.state with constructorOutput? := none } []
+      CallResult.returned { runtime'.state with constructorOutput? := none, rawReturnData? := none } []
   | Result.reverted runtime' revert =>
       let _ := runtime'
       CallResult.reverted state revert.untagFixedBytes
@@ -11395,6 +11743,7 @@ inductive FunctionExitKind where
   | bareReturnCollectsNamedReturns
   | explicitReturnValues
   | constructorReturnsCode
+  | returnsRawBytes
   | selfdestructReturnsEmpty
   | revertRollsBack
   | invalidControlReverts
@@ -11408,6 +11757,7 @@ def FunctionExitKind.ofBodyResult : Result -> FunctionExitKind
       else
         FunctionExitKind.explicitReturnValues
   | Result.constructorReturned _ _ => FunctionExitKind.constructorReturnsCode
+  | Result.rawReturned _ _ => FunctionExitKind.returnsRawBytes
   | Result.selfdestructed _ => FunctionExitKind.selfdestructReturnsEmpty
   | Result.reverted _ _ => FunctionExitKind.revertRollsBack
   | Result.broke _ => FunctionExitKind.invalidControlReverts
