@@ -10036,6 +10036,10 @@ def exprIsCompileTimeConstant (env : CheckEnv) :
   | Solidity.Expr.ident name => env.isConstantName name
   | Solidity.Expr.typeName _ => true
   | Solidity.Expr.member
+      (Solidity.Expr.member (Solidity.Expr.typeName _) _) "selector" => true
+  | Solidity.Expr.member
+      (Solidity.Expr.member (Solidity.Expr.ident "this") _) "selector" => true
+  | Solidity.Expr.member
       (Solidity.Expr.typeName _) _ => true
   | Solidity.Expr.member _ _ => false
   | Solidity.Expr.index base index =>
