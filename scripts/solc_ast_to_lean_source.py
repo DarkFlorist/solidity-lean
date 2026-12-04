@@ -1598,7 +1598,7 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
         name = YUL_WORD_BINDINGS_BY_ID.get(declaration)
         if (name is None or reference["valueSize"] != 1 or reference["isSlot"]
                 or reference["isOffset"] or reference.get("suffix")):
-            reject("expected a direct Solidity uint256 local reference")
+            reject("expected a direct Solidity uint256 or bool local reference")
         index = externals[declaration]
         source_span = reference["src"]
         if source_span in references:
@@ -1623,25 +1623,31 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
             reject(f"unknown Yul local {name!r}")
         return f"(.local {lean_string(name)})"
 
+    def word_literal(term: dict[str, Any]) -> int:
+        if term["nodeType"] != "YulLiteral" or term["kind"] != "number":
+            reject("expected a constant word")
+        text = term["value"]
+        value = int(text, 16 if text.startswith("0x") else 10)
+        if not 0 <= value < 2**256:
+            reject("literal is outside uint256")
+        return value
+
     def expr(term: dict[str, Any]) -> str:
         kind = term["nodeType"]
         if kind == "YulIdentifier":
             return f"(.read {ref(term)})"
-        if kind == "YulLiteral" and term["kind"] == "number":
-            text = term["value"]
-            value = int(text, 16 if text.startswith("0x") else 10)
-            if not 0 <= value < 2**256:
-                reject("literal is outside uint256")
-            return f"(.literal {value})"
+        if kind == "YulLiteral":
+            return f"(.literal {word_literal(term)})"
         if kind != "YulFunctionCall":
             reject(f"unsupported expression {kind}")
         name = term["functionName"]["name"]
         arguments = term["arguments"]
-        if name == "not" and len(arguments) == 1:
-            return f"(.bitNot {expr(arguments[0])})"
+        if name in {"not", "iszero"} and len(arguments) == 1:
+            op = "bitNot" if name == "not" else "isZero"
+            return f"(.{op} {expr(arguments[0])})"
         if name == "mulmod" and len(arguments) == 3:
             return "(.mulmod " + " ".join(map(expr, arguments)) + ")"
-        if name in {"add", "sub", "mul", "div", "lt", "gt"} and len(arguments) == 2:
+        if name in {"add", "sub", "mul", "div", "mod", "eq", "lt", "gt", "or", "shr", "byte"} and len(arguments) == 2:
             return f"(.binary .{name} " + " ".join(map(expr, arguments)) + ")"
         reject(f"unsupported word operation {name!r}")
 
@@ -1660,6 +1666,24 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
         elif kind == "YulAssignment" and len(statement["variableNames"]) == 1:
             rhs = expr(statement["value"])
             body.append(f".assign {ref(statement['variableNames'][0])} {rhs}")
+        elif kind == "YulExpressionStatement":
+            call = statement["expression"]
+            if call["nodeType"] != "YulFunctionCall":
+                reject("expected a statement-level builtin call")
+            builtin = call["functionName"]["name"]
+            arguments = call["arguments"]
+            if builtin not in {"mstore", "revert"} or len(arguments) != 2:
+                reject(f"unsupported statement builtin {builtin!r}")
+            offset = word_literal(arguments[0])
+            if builtin == "mstore":
+                if offset + 32 > 64:
+                    reject("mstore extends outside scratch memory")
+                body.append(f".mstore {offset} {expr(arguments[1])}")
+            else:
+                size = word_literal(arguments[1])
+                if size and offset + size > 64:
+                    reject("revert reads outside scratch memory")
+                body.append(f".revert {offset} {size}")
         else:
             reject(f"unsupported statement {kind}")
 
@@ -2443,7 +2467,7 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
         node["id"]: node["name"]
         for node in ast_objects(ast)
         if node.get("nodeType") == "VariableDeclaration"
-        and node.get("typeDescriptions", {}).get("typeString") == "uint256"
+        and node.get("typeDescriptions", {}).get("typeString") in {"uint256", "bool"}
         and not node.get("stateVariable")
     }
     guard_no_unsupported_nodes(ast)

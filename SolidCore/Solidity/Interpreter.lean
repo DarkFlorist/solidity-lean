@@ -9933,16 +9933,22 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
       | Stmt.skip => pure (Result.normal runtime)
       | Stmt.inlineYul assembly => do
           let result : Except RevertData Runtime := do
-            let inputs ← assembly.externals.mapM fun name =>
-              match runtime.lookupLocal? name with
-              | some value => value.expectWord
-              | none => .error .typeMismatch
-            let outputs ← (InlineYul.run assembly.body inputs.toArray).mapError
+            let inputs ← assembly.externals.mapM fun name => do
+              let value ← match runtime.lookupLocal? name with
+                | some value => value.forceAbiLazy
+                | none => .error .typeMismatch
+              value.expectWord
+            let outcome ← (InlineYul.run assembly.body inputs.toArray runtime.scratch).mapError
               (fun _ => RevertData.typeMismatch)
-            (assembly.externals.zip outputs.toList).foldlM (fun current (name, word) =>
-              match current.assignLocalRaw? name (.word word) with
-              | some updated => .ok updated
-              | none => .error .typeMismatch) runtime
+            match outcome with
+            | .reverted bytes => .error (RevertData.fromRawBytes bytes)
+            | .normal outputs scratch =>
+                let writes := (assembly.externals.zip outputs.toList).zipIdx.filter
+                  (fun (_, index) => assembly.writesExternal index)
+                writes.foldlM (fun current ((name, word), _) =>
+                  match current.assignLocalRaw? name (.word word) with
+                  | some updated => .ok updated
+                  | none => .error .typeMismatch) { runtime with scratch }
           match result with
           | .ok updated => pure (.normal updated)
           | .error error => pure (.reverted runtime error)

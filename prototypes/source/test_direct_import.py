@@ -113,3 +113,29 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn('Stmt.inlineYul { externals := ["a", "b", "high", "low"]', lean)
         self.assertIn('.declare "mm" (.mulmod (.read (.external 0))', lean)
         self.assertIn('.assign (.external 2) (.binary .sub', lean)
+
+    def test_imports_scratch_revert_and_rejects_out_of_range_store(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract PanicFixture {
+                function panic(uint256 code) external pure {
+                    assembly ("memory-safe") {
+                        mstore(0, 0x4e487b71)
+                        mstore(32, code)
+                        revert(28, 36)
+                    }
+                }
+            }
+        """
+
+        def render(text):
+            output = compile_solc(
+                self.compiler, {"Panic.sol": text}, {"*": {"": ["ast"]}},
+            )
+            graph = importer.AnalyzedSourceGraph(output)
+            ast = graph.for_contract("Panic.sol", "PanicFixture")
+            return importer.render_module(ast, "Panic.sol", "PanicFixture", "DirectImport", True)
+
+        self.assertIn('.mstore 32 (.read (.external 0)), .revert 28 36', render(source))
+        with self.assertRaisesRegex(importer.ImportError, "mstore extends outside scratch memory"):
+            render(source.replace("mstore(32, code)", "mstore(33, code)"))

@@ -1,8 +1,9 @@
-import SolidCore.Solidity.Shared.Word
+import SolidCore.Solidity.Shared.Precompile
 
 /-! Straight-line inline Yul word operations. The enclosing Solidity
 interpreter supplies the external word bindings. Yul declarations remain
-local to the assembly block. -/
+local to the assembly block. The block can access the Solidity frame’s
+64-byte scratch area. -/
 namespace SolidCore.Solidity.InlineYul
 
 open Shared
@@ -13,7 +14,7 @@ inductive Ref where
   deriving Repr
 
 inductive BinaryOp where
-  | add | sub | mul | div | lt | gt
+  | add | sub | mul | div | mod | eq | lt | gt | or | shr | byte
   deriving Repr
 
 def BinaryOp.eval : BinaryOp → Word → Word → Word
@@ -21,13 +22,19 @@ def BinaryOp.eval : BinaryOp → Word → Word → Word
   | .sub => subWord
   | .mul => mulWord
   | .div => divWord
+  | .mod => modWord
+  | .eq => eqWord
   | .lt => ltWord
   | .gt => gtWord
+  | .or => orWord
+  | .shr => shrWord
+  | .byte => byteWord
 
 inductive Expr where
   | literal (value : Word)
   | read (ref : Ref)
   | bitNot (value : Expr)
+  | isZero (value : Expr)
   | binary (op : BinaryOp) (left right : Expr)
   | mulmod (left right modulus : Expr)
   deriving Repr
@@ -35,6 +42,8 @@ inductive Expr where
 inductive Stmt where
   | declare (name : String) (value : Expr)
   | assign (target : Ref) (value : Expr)
+  | mstore (offset : Nat) (value : Expr)
+  | revert (offset size : Nat)
   deriving Repr
 
 structure Block where
@@ -48,11 +57,13 @@ inductive Error where
   | unknownLocal (name : String)
   | unknownExternal (index : Nat)
   | duplicateLocal (name : String)
+  | scratchBounds (offset size : Nat)
   deriving Repr
 
 private structure Frame where
   locals : Bindings := []
   externals : Array Word
+  scratch : List Nat
 
 private def Frame.read (frame : Frame) : Ref → Except Error Word
   | .local name =>
@@ -77,6 +88,7 @@ private def Expr.eval (frame : Frame) : Expr → Except Error Word
   | .literal value => pure (norm value)
   | .read ref => frame.read ref
   | .bitNot value => return notWord (← value.eval frame)
+  | .isZero value => return iszeroWord (← value.eval frame)
   | .binary op left right => do
       let r ← right.eval frame
       let l ← left.eval frame
@@ -87,20 +99,52 @@ private def Expr.eval (frame : Frame) : Expr → Except Error Word
       let l ← left.eval frame
       pure (mulmodWord l r m)
 
-private def Stmt.eval (frame : Frame) : Stmt → Except Error Frame
-  | .declare name value => do
+def scratchSize : Nat := 64
+
+private def paddedPrefix (size : Nat) (bytes : List Nat) : List Nat :=
+  bytes.take size ++ List.replicate (size - bytes.length) 0
+
+def Block.writesExternal (assembly : Block) (index : Nat) : Bool :=
+  assembly.body.any fun
+    | .assign (.external target) _ => target == index
+    | _ => false
+
+def Block.alwaysReverts (assembly : Block) : Bool :=
+  assembly.body.any fun
+    | .revert .. => true
+    | _ => false
+
+inductive Result where
+  | normal (externals : Array Word) (scratch : List Nat)
+  | reverted (bytes : List Nat)
+  deriving Repr
+
+private def evalStmts (frame : Frame) : List Stmt → Except Error Result
+  | [] => pure (.normal frame.externals frame.scratch)
+  | .declare name value :: rest => do
       if (frame.locals.lookup name).isSome then
         throw (.duplicateLocal name)
       let word ← value.eval frame
-      pure { frame with locals := (name, word) :: frame.locals }
-  | .assign target value => do
+      evalStmts { frame with locals := (name, word) :: frame.locals } rest
+  | .assign target value :: rest => do
       let word ← value.eval frame
-      frame.assign target word
+      evalStmts (← frame.assign target word) rest
+  | .mstore offset value :: rest => do
+      let word ← value.eval frame
+      if offset + 32 > scratchSize then
+        throw (.scratchBounds offset 32)
+      let scratch := paddedPrefix offset frame.scratch ++
+        Precompile.wordBytesBE word ++ frame.scratch.drop (offset + 32)
+      evalStmts { frame with scratch } rest
+  | .revert offset size :: _ =>
+      if size == 0 then pure (.reverted [])
+      else if offset + size > scratchSize then throw (.scratchBounds offset size)
+      else pure (.reverted (paddedPrefix size (frame.scratch.drop offset)))
 
-/-- Run a block with its own local frame and return the updated Solidity
-bindings. A binding can be read or assigned only if it exists in its scope. -/
-def run (stmts : List Stmt) (externals : Array Word) : Except Error (Array Word) := do
-  let frame ← stmts.foldlM (fun frame stmt => Stmt.eval frame stmt) { externals := externals }
-  pure frame.externals
+/-- Run a block with its own local frame and the Solidity frame's scratch
+memory. A binding can be read or assigned only if it exists in its scope. -/
+def run (stmts : List Stmt) (externals : Array Word) (scratch : List Nat := []) :
+    Except Error Result :=
+  evalStmts { externals, scratch } stmts
 
 end SolidCore.Solidity.InlineYul

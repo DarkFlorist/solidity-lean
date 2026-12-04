@@ -12,8 +12,8 @@ def limbs : List Stmt :=
 
 def agrees (a b : Nat) : Bool :=
   match run limbs #[a, b, 0, 0] with
-  | .error _ => false
-  | .ok values => values == #[a, b, a * b / wordModulus, a * b % wordModulus]
+  | .ok (.normal values _) => values == #[a, b, a * b / wordModulus, a * b % wordModulus]
+  | _ => false
 
 #guard agrees 0 0
 #guard agrees 13 17
@@ -21,11 +21,24 @@ def agrees (a b : Nat) : Bool :=
 #guard agrees (wordModulus - 1) (wordModulus - 1)
 #guard agrees (wordModulus - 2) (wordModulus - 3)
 #guard match run [.assign (.external 0) (.mulmod (.literal 2) (.literal 3) (.literal 0))] #[99] with
-  | .ok value => value == #[0]
-  | .error _ => false
+  | .ok (.normal value _) => value == #[0]
+  | _ => false
 #guard match run [.assign (.external 1) (.literal 3)] #[99] with
   | .error (.unknownExternal 1) => true
   | _ => false
 #guard match run [.declare "x" (.literal 1), .assign (.local "x") (.literal 2)] #[99] with
-  | .ok value => value == #[99]
-  | .error _ => false
+  | .ok (.normal value _) => value == #[99]
+  | _ => false
+
+
+#guard match run [.mstore 0 (.literal 0x4e487b71), .mstore 32 (.literal 17), .revert 28 36] #[] with
+  | .ok (.reverted bytes) => bytes == [0x4e, 0x48, 0x7b, 0x71] ++ List.replicate 31 0 ++ [17]
+  | _ => false
+
+#guard match run [.mstore 33 (.literal 7)] #[] with
+  | .error (.scratchBounds 33 32) => true
+  | _ => false
+
+#guard match run [.mstore 1 (.literal 7)] #[] [42, 43] with
+  | .ok (.normal _ bytes) => bytes == [42] ++ List.replicate 31 0 ++ [7]
+  | _ => false

@@ -11342,12 +11342,13 @@ def checkStmt (env : CheckEnv) :
   | Solidity.Stmt.inlineAssembly _ =>
       Except.error (TypeError.unsupported "inline assembly")
   | stmt@(Solidity.Stmt.inlineYul assembly) => do
-      for name in assembly.externals do
-        let isWord := match env.lookupVar? name with
+      for (name, index) in assembly.externals.zipIdx do
+        let supported := match env.lookupVar? name with
           | some (.uint 256) => true
+          | some .bool => !assembly.writesExternal index
           | _ => false
-        require (env.isLocalName name && isWord)
-          (TypeError.unsupported ("inline Yul requires a local uint256 binding: " ++ name))
+        require (env.isLocalName name && supported)
+          (TypeError.unsupported ("inline Yul requires a local uint256 or read-only bool: " ++ name))
       require (assembly.externals.eraseDups.length == assembly.externals.length)
         (TypeError.unsupported "duplicate inline Yul binding")
       match Solidity.InlineYul.run assembly.body (Array.replicate assembly.externals.length 0) with
@@ -13655,8 +13656,8 @@ def Stmt.pointerReturnFlowFuel :
   | fuel + 1, env, requirements, placeholder, assigned,
       Solidity.Stmt.unchecked body =>
       Stmt.pointerReturnFlowFuel fuel env requirements placeholder assigned body
-  | _ + 1, _, _, _, assigned, Solidity.Stmt.inlineYul _ =>
-      { normal? := some assigned }
+  | _ + 1, _, _, _, assigned, Solidity.Stmt.inlineYul assembly =>
+      { normal? := if assembly.alwaysReverts then none else some assigned }
   | _ + 1, _, _, _, _, Solidity.Stmt.inlineAssembly _ =>
       { unsafeReturn := true }
   | fuel + 1, env, requirements, placeholder, assigned,
@@ -13795,6 +13796,7 @@ def Stmt.revertFlowFuel :
       else
         (true, false)
   | _ + 1, _, Solidity.Stmt.revertCall _ => (false, false)
+  | _ + 1, _, Solidity.Stmt.inlineYul assembly => (!assembly.alwaysReverts, false)
   | _ + 1, _, Solidity.Stmt.returnValues _ => (false, true)
   | fuel + 1, arNames,
       Solidity.Stmt.ifElse _ thenBranch (some elseBranch) =>
@@ -14101,8 +14103,8 @@ def Stmt.pointerLocalFlowFuel :
   | fuel + 1, name, assigned,
       Solidity.Stmt.unchecked body =>
       Stmt.pointerLocalFlowFuel fuel name assigned body
-  | _ + 1, _, assigned, Solidity.Stmt.inlineYul _ =>
-      { normal? := some assigned }
+  | _ + 1, _, assigned, Solidity.Stmt.inlineYul assembly =>
+      { normal? := if assembly.alwaysReverts then none else some assigned }
   | _ + 1, _, _, Solidity.Stmt.inlineAssembly _ =>
       { unsafeReturn := true }
   | _ + 1, _, assigned, Solidity.Stmt.modifierPlaceholder =>
