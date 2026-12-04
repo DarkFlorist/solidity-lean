@@ -9924,13 +9924,18 @@ def Stmt.anfPreprocess (structEnv : StructEnv) (internalFuel : Nat)
           | Stmt.returnValues
               (some (Expr.call (Expr.typeName _)
                 [Arg.positional (Expr.member _ "selector")])) => none
-          | Stmt.expr e@(Expr.call _ _) =>
-              match Expr.anfHoistableCallTy? functions freeFunctions env
-                  externalCallKindEnv storageNames e with
-              | some _ => none
-              | none =>
-                  Stmt.anfNormalizeSelf? structEnv functions freeFunctions env
-                    externalCallKindEnv storageNames eventIndexedEnv stmt1
+          | Stmt.expr e@(Expr.call callee _) =>
+              let hasCallReceiver := match callee with
+                | Expr.member receiver _ => Expr.anfReceiverIsCall receiver
+                | _ => false
+              -- A typed discarded result can lower directly only when its
+              -- receiver does not itself need a call prelude.
+              if !hasCallReceiver &&
+                  (Expr.anfHoistableCallTy? functions freeFunctions env
+                    externalCallKindEnv storageNames e).isSome then none
+              else
+                Stmt.anfNormalizeSelf? structEnv functions freeFunctions env
+                  externalCallKindEnv storageNames eventIndexedEnv stmt1
           | Stmt.expr e@(Expr.callWithOptions _ _ _) =>
               match Expr.anfHoistableCallTy? functions freeFunctions env
                   externalCallKindEnv storageNames e with

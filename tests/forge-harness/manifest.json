@@ -1708,6 +1708,16 @@
       "expect": "true"
      },
      {
+      "label": "discardedCallEvaluatesConvertedReceiverFirst",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"discardCallWithConvertedReceiver\" SolidCore.Solidity.Source.State.empty [] 12",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "negativeIntegerLiteralUsesSignedOverload",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"negativeLiteralOverload\" SolidCore.Solidity.Source.State.empty [] 2",
+      "expect": "Except.ok true"
+     },
+     {
       "label": "explicitIntegerLiteralTypeKeepsOverload",
       "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"explicitLiteralType\" SolidCore.Solidity.Source.State.empty [] 2",
       "expect": "Except.ok true"
@@ -1715,6 +1725,11 @@
      {
       "label": "stringLiteralUsesDeclaredBytesParameter",
       "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"stringLiteralAsCallBytes\" SolidCore.Solidity.Source.State.empty [] 2",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "widenedConditionalArgumentUsesDeclaredSelector",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"widenedConditionalArgument\" SolidCore.Solidity.Source.State.empty [.word 0] 307",
       "expect": "Except.ok true"
      },
      {

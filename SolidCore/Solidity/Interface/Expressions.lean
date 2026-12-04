@@ -8159,7 +8159,7 @@ def Expr.anfHoistableCallStorageReturn
 
 def anfHoistFuel : Nat := 100000
 
-private def Expr.anfReceiverIsCall : Expr → Bool
+def Expr.anfReceiverIsCall : Expr → Bool
   | .call (.typeName _) [.positional inner] => Expr.anfReceiverIsCall inner
   | .call (.typeName _) _ => false
   | .call .. | .callWithOptions .. => true

@@ -53,12 +53,21 @@ contract ExtcallBinaryForgeTest {
         require(a == 3 && b == 6, "tuple assign");
     }
 
+    function testNegativeIntegerLiteralUsesSignedOverload() public view {
+        require(target.negativeLiteralOverload() == 2, "wrong signed overload");
+    }
+
     function testExplicitLiteralTypeKeepsOverload() public view {
         require(target.explicitLiteralType() == 2, "wrong overload");
     }
 
     function testStringLiteralAsCallBytes() public view {
         require(target.stringLiteralAsCallBytes() == 2, "string literal bytes");
+    }
+
+    function testWidenedConditionalArgumentUsesDeclaredSelector() public view {
+        require(target.widenedConditionalArgument(true) == 8, "first conditional argument");
+        require(target.widenedConditionalArgument(false) == 307, "second conditional argument");
     }
 
     function testNarrowLiteralCall() public view {
@@ -104,6 +113,10 @@ contract ExtcallBinaryForgeTest {
 
     function testCastReceiverBeforeArgument() public {
         require(target.castReceiverBeforeArgument() == 12, "cast receiver order");
+    }
+
+    function testDiscardedCallEvaluatesConvertedReceiverFirst() public {
+        require(target.discardCallWithConvertedReceiver() == 12, "discarded call receiver order");
     }
 
     function testReturnConditionalSkipsExternalCall() public view {

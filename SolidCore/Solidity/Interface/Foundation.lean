@@ -6197,23 +6197,28 @@ def ExternalCallKindEntry.namedArgExprs? (entry : ExternalCallKindEntry)
 -- `Expr.toCoreFixedBytesLiteralAs?` — the SAME conversion TypeCheck already
 -- accepts (`toCoreFixedBytesLiteralAs?` / `Literal.toFixedBytesWord?`).
 --
--- Integer literals also need the declared parameter type to select the
--- correct overload, even when their ABI word is unchanged.
+-- Check untyped integer literals against the declared parameter before using
+-- their default ABI type. String literals may also target dynamic bytes.
 def Expr.toAbiEncodeArgAgainst? (storageNames : List Name) (paramTy : Ty)
     (expr : Expr) : Option (CoreTy × CoreExpr) := do
   let coreTy ← Ty.toCore? paramTy
+  let sourceTy := Expr.abiTy? storageNames expr
+  let integerWidening :=
+    match sourceTy, paramTy with
+    | some actual@(Ty.uint _), Ty.uint _
+    | some actual@(Ty.int _), Ty.int _ => Ty.canImplicitlyConvert actual paramTy
+    | _, _ => false
   let coreExpr ←
-    if Expr.abiTy? storageNames expr == some paramTy then
+    if Ty.isIntOrUint paramTy && Expr.isRawNumberLiteralExpression expr then
+      Expr.toCoreNumericLiteralAs? paramTy expr
+    else if sourceTy == some paramTy || integerWidening then
       Expr.toCore? storageNames expr
     else
       match paramTy, expr with
       | Ty.bytes, Expr.literal (Literal.string _)
       | Ty.bytes, Expr.literal (Literal.unicodeString _) =>
           Expr.toCore? storageNames expr
-      | _, _ =>
-          (Expr.toCoreFixedBytesLiteralAs? paramTy expr).orElse
-            (fun _ => if Expr.isRawNumberLiteralExpression expr then
-              Expr.toCoreNumericLiteralAs? paramTy expr else none)
+      | _, _ => Expr.toCoreFixedBytesLiteralAs? paramTy expr
   some (coreTy, coreExpr)
 
 -- Zip the DECLARED parameter types with the (already param-ordered, positional)

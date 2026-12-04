@@ -51,6 +51,13 @@ contract ExtcallBinaryHarnessTarget is ILimitReader {
     function literalOverload(uint48) external pure returns (uint256) { return 1; }
     function literalOverload(uint256) external pure returns (uint256) { return 2; }
 
+    function signedOverload(uint256) external pure returns (uint256) { return 1; }
+    function signedOverload(int256) external pure returns (uint256) { return 2; }
+
+    function negativeLiteralOverload() external view returns (uint256) {
+        return this.signedOverload(-1);
+    }
+
     function explicitLiteralType() external view returns (uint256) {
         return this.literalOverload(uint256(0));
     }
@@ -61,6 +68,10 @@ contract ExtcallBinaryHarnessTarget is ILimitReader {
 
     function stringLiteralAsCallBytes() external view returns (uint256) {
         return this.literalPayloadLength("") + this.literalPayloadLength(unicode"é");
+    }
+
+    function widenedConditionalArgument(bool first) external view returns (uint48) {
+        return this.smallClock(7, first ? 1 : 300);
     }
 
     function narrowLiteralCall(uint48 deadline) external view returns (uint48) {
@@ -220,6 +231,12 @@ contract ExtcallBinaryHarnessTarget is ILimitReader {
     function castReceiverBeforeArgument() external returns (uint256) {
         order = 0;
         return ExtcallBinaryHarnessTarget(address(this.receiver())).identity(argument());
+    }
+
+    function discardCallWithConvertedReceiver() external returns (uint256) {
+        order = 0;
+        ExtcallBinaryHarnessTarget(address(this.receiver())).identity(argument());
+        return order;
     }
 
     function checkedValue(bool fail) external pure returns (uint256) {
