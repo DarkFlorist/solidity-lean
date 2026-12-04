@@ -6313,12 +6313,9 @@ def Expr.functionPointerSelectorCore? (storageNames : List Name)
       let elseCore ← Expr.functionPointerSelectorCore? storageNames elsePointer argTys
       some (SolidCore.Solidity.Source.Expr.ternary condCore thenCore elseCore)
   | Expr.member _ name => do
-      if name == "call" || name == "staticcall" ||
-          name == "delegatecall" || name == "send" ||
-          name == "transfer" then
-        none
-      else
-        some ()
+      -- The type checker validates that encodeCall receives a declared external
+      -- function. A member such as IERC20.transfer may share a name with an
+      -- address builtin while having a different selector.
       let signature ← externalFunctionSignature? name argTys
       some
         (SolidCore.Solidity.Source.Expr.word
