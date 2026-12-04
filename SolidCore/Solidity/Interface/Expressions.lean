@@ -8659,4 +8659,28 @@ def Stmt.anfNormalizeExternalTupleReturn?
     some (Stmt.annotateAbi env (Stmt.resolveStructs structEnv env
       (Stmt.block (prelude ++ [Stmt.returnValues (some (.tuple outputs))]))))
 
+/-- Normalize a tuple-valued member call while capturing the receiver before
+    hoisted argument effects. The tuple assignment itself remains after the call. -/
+def Expr.anfHoistExternalTupleCall?
+    (functions freeFunctions : List FunctionDecl) (env : TypeEnv)
+    (externalCallKindEnv : ExternalCallKindEnv) (storageNames : List Name)
+    (receiver : Expr) (name : Name) (args : List Arg) : Option (List Stmt × Expr) := do
+  let (next, receiverPrelude, target) :=
+    Expr.anfHoist functions freeFunctions env externalCallKindEnv storageNames anfHoistFuel 0 receiver
+  let (_, argPrelude, args') :=
+    Args.anfHoist functions freeFunctions env externalCallKindEnv storageNames anfHoistFuel next [] args
+  if receiverPrelude.isEmpty && argPrelude.isEmpty then none else some ()
+  let receiverEnv := anfPreludeTypeEnv env receiverPrelude
+  let some ty@(Ty.user _) := Expr.abiTyWithEnv? receiverEnv target | none
+  let targetName := "_sol_tuple_receiver_"
+  let capture := Stmt.varDecl [{ name := some targetName, ty := some ty }] (some target)
+  let prelude := receiverPrelude ++ [capture] ++ argPrelude
+  let callEnv := anfPreludeTypeEnv env prelude
+  let call := Expr.call (Expr.member (.ident targetName) name) args'
+  let returns ← Expr.externalCallDeclaredReturnTysWithKindEnv? storageNames callEnv
+    externalCallKindEnv (Expr.annotateAbi callEnv call)
+  match returns with
+  | _ :: _ :: _ => some (prelude, call)
+  | _ => none
+
 end SolidCore.Solidity.Executable

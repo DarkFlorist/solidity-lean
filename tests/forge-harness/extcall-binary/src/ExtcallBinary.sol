@@ -113,6 +113,16 @@ contract ExtcallBinaryHarnessTarget {
         (a, b) = this.tupleValues(tupleInputs());
     }
 
+    function tuplePair(uint48 first, uint256 second) external pure returns (bool, uint256) {
+        return (first == 3, second);
+    }
+
+    function tupleAssignNestedArguments() external returns (bool first, uint256 second) {
+        order = 0;
+        ExtcallBinaryHarnessTarget receiver = this;
+        (first, second) = receiver.tuplePair(uint48(this.appendDigit(3)), this.appendDigit(4));
+    }
+
     function tupleAssignConditional(bool first) external view returns (uint256 a, uint256 b) {
         uint256[3] memory left = [uint256(1), 2, 3];
         uint256[3] memory right = [uint256(4), 5, 6];

@@ -9950,6 +9950,12 @@ def Stmt.anfPreprocess (structEnv : StructEnv) (internalFuel : Nat)
                       (Stmt.block (prelude ++
                         [Stmt.expr (Expr.assign (Expr.tuple targets) AssignOp.assign call)]))))
               | _ => none
+          | Stmt.expr (Expr.assign (Expr.tuple targets) AssignOp.assign
+              (Expr.call (Expr.member receiver name) args)) => do
+              let (prelude, call) ← Expr.anfHoistExternalTupleCall? functions freeFunctions env
+                externalCallKindEnv storageNames receiver name args
+              some (Stmt.annotateAbi env (Stmt.resolveStructs structEnv env
+                (Stmt.block (prelude ++ [Stmt.expr (Expr.assign (Expr.tuple targets) .assign call)]))))
           | Stmt.expr (Expr.assign (Expr.tuple _) _ _) => none
           | _ =>
               Stmt.anfNormalizeSelf? structEnv functions freeFunctions env

@@ -53,6 +53,11 @@ contract ExtcallBinaryForgeTest {
         require(a == 3 && b == 6, "tuple assign");
     }
 
+    function testTupleAssignNestedArguments() public {
+        (bool first, uint256 second) = target.tupleAssignNestedArguments();
+        require(first && second == 34, "tuple assign argument order");
+    }
+
     function testTupleAssignConditional() public view {
         (uint256 a, uint256 b) = target.tupleAssignConditional(true);
         require(a == 3 && b == 6, "first tuple branch");
