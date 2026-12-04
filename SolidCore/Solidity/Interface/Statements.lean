@@ -3665,7 +3665,17 @@ def Stmt.lowerCore? (internalFuel : Nat) (ctx? : Option StmtLoweringCtx)
         let ty ← TypeEnv.lookup? ctx.env name
         let layout ← Ty.toCoreStorageLayout? ty
         some (index, layout)
-      some (.inlineYul assembly layouts)
+      let structs ← assembly.memoryStructs.mapM fun index => do
+        let ctx ← ctx?
+        let name ← assembly.externals[index]?
+        let ty ← TypeEnv.lookup? ctx.env name
+        match ← Ty.toCore? ty with
+        | .tuple fields =>
+            if fields.all SolidCore.Solidity.Source.Ty.isYulMemoryStructField then
+              some (index, fields)
+            else none
+        | _ => none
+      some (.inlineYul assembly layouts structs)
   -- Solidity accepts the special base-dispatch namespace as a bare
   -- expression statement (`super;`). Merely evaluating that namespace has
   -- no runtime effect; only a member call such as `super.f()` dispatches.

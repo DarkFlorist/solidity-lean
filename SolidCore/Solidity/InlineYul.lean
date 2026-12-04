@@ -15,7 +15,7 @@ inductive Ref where
   deriving Repr
 
 inductive BinaryOp where
-  | add | sub | mul | div | mod | eq | lt | gt | or | and | shr | byte
+  | add | sub | mul | div | mod | eq | lt | gt | or | and | shl | shr | byte
   deriving Repr
 
 def BinaryOp.eval : BinaryOp → Word → Word → Word
@@ -29,6 +29,7 @@ def BinaryOp.eval : BinaryOp → Word → Word → Word
   | .gt => gtWord
   | .or => orWord
   | .and => andWord
+  | .shl => shlWord
   | .shr => shrWord
   | .byte => byteWord
 
@@ -75,6 +76,7 @@ structure Block where
   storageSlots : List Nat := []
   storageSlotReads : List Nat := []
   calldataPointers : List Nat := []
+  memoryStructs : List Nat := []
   body : List Stmt
   deriving Repr
 
@@ -99,6 +101,7 @@ structure Memory where
   scratch : List Nat := []
   freePointer : Word := 0x80
   temporary : List (Nat × Nat) := []
+  retainedStructs : List (Nat × Nat) := []
   /-- Encoded Solidity allocations exposed by external bytes bindings. -/
   allocated : List (Nat × List Nat) := []
   deriving Repr
@@ -143,7 +146,8 @@ private def inAllocation (offset size : Nat) (region : Nat × List Nat) : Bool :
 private def Memory.writable (memory : Memory) (offset size : Nat) : Bool :=
   size == 0 || offset + size ≤ scratchSize ||
     max 0x80 memory.temporaryStart ≤ offset ||
-    memory.allocated.any (inAllocation offset size)
+    memory.allocated.any (inAllocation offset size) ||
+    memory.retainedStructs.any (fun (base, length) => base ≤ offset && offset + size ≤ base + length)
 
 /-- Bound bulk copies before allocating their zero padding. -/
 private def Memory.copyWritable (memory : Memory) (offset size : Nat) : Bool :=

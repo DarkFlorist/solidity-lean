@@ -536,3 +536,32 @@ private def checksAbiCalldataPointer (dynamic : Bool) : Bool := Id.run do
 
 #guard checksAbiCalldataPointer false
 #guard checksAbiCalldataPointer true
+
+#guard
+  let context := Context.empty
+  let fields := [Ty.uint256]
+  let (rt, input) := (Runtime.ofState State.empty).allocMemory (.tuple [.word 42])
+  let rt := (rt.declareLocal "input" input).declareLocal "result" (.tuple [.word 0])
+  let rt := (rt.declareLocal "pointer" (.word 0)).declareLocal "readback" (.word 0)
+  let ptr := InlineYul.Expr.read (.local "ptr")
+  let copy : InlineYul.Block :=
+    { externals := ["input", "result", "pointer"], memoryStructs := [0, 1]
+      body :=
+        [.declare "ptr" (.mload (.literal 64)),
+         .mcopy ptr (.read (.external 0)) (.literal 32),
+         .assign (.external 1) ptr,
+         .assign (.external 2) ptr,
+         .mstore (.literal 64) (.binary .add ptr (.literal 32))] }
+  let readback : InlineYul.Block :=
+    { externals := ["pointer", "readback"]
+      body := [.assign (.external 1) (.mload (.read (.external 0)))] }
+  let body := Stmt.block
+    [.inlineYul copy [] [(0, fields), (1, fields)],
+     .assign (.index (.var "result") (.word 0)) (.word 43),
+     .inlineYul readback]
+  match SolI.runFromContext 1 context (Stmt.eval 4 [] context rt body) with
+  | .ok (.normal out) =>
+      match out.lookupLocal? "readback", out.derefMemoryValue input with
+      | some (.word 43), .ok (.tuple [.word 42]) => true
+      | _, _ => false
+  | _ => false

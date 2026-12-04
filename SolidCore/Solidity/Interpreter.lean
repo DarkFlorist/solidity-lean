@@ -1283,6 +1283,9 @@ structure Runtime where
       trailing bytes are zero. Internal calls share this frame. -/
   scratch : List Byte := []
   yulTemporaryMemory : List (Nat × Byte) := []
+  /-- Flat Solidity structs sharing the native Yul byte memory. -/
+  yulStructLayouts : List (Nat × List Ty) := []
+  yulStructSnapshots : List (Nat × List Byte) := []
   /-- Bytes beyond a typed array’s logical length after an inline Yul write. -/
   yulBytesTails : List (Nat × List Byte) := []
   returndata : List Byte := []
@@ -8862,7 +8865,8 @@ inductive ScratchWrite where
 inductive Stmt where
   | scratchWrite : ScratchWrite -> Nat -> Expr -> Stmt
   | skip : Stmt
-  | inlineYul (assembly : InlineYul.Block) (slotLayouts : List (Nat × StorageLayout) := []) : Stmt
+  | inlineYul (assembly : InlineYul.Block) (slotLayouts : List (Nat × StorageLayout) := [])
+      (memoryLayouts : List (Nat × List Ty) := []) : Stmt
   | block : List Stmt -> Stmt
   | varDecl : Ty -> String -> Option Expr -> Stmt
   | memoryVarDecl : Ty -> String -> Option Expr -> Stmt
@@ -9443,7 +9447,7 @@ def Stmt.normalizeStorageValueUses : Stmt -> Stmt
   | Stmt.selfdestruct expr =>
       Stmt.selfdestruct
         (Expr.normalizeStorageValueUses StoragePosition.pointerUse expr)
-  | Stmt.inlineYul assembly layouts => Stmt.inlineYul assembly layouts
+  | Stmt.inlineYul assembly slots structs => Stmt.inlineYul assembly slots structs
   | Stmt.checked stmt => Stmt.checked stmt.normalizeStorageValueUses
   | Stmt.unchecked stmt => Stmt.unchecked stmt.normalizeStorageValueUses
 
@@ -10045,8 +10049,102 @@ private def Runtime.acceptsYulFreePointer (runtime : Runtime) (pointer : Nat) : 
     | some value => address + value.memoryAllocationBytes ≤ pointer
     | none => false
 
+def Ty.isYulMemoryStructField : Ty → Bool
+  | .uint256 | .int256 | .bool | .address | .fixedBytes _ => true
+  | _ => false
+
+private def Runtime.registerYulStruct (runtime : Runtime) (name : String)
+    (fields : List Ty) : Option Runtime :=
+  if !fields.all Ty.isYulMemoryStructField then none
+  else
+    match runtime.lookupLocal? name with
+    | some (.memoryRef id) =>
+        some { runtime with yulStructLayouts :=
+          (id, fields) :: runtime.yulStructLayouts.filter (·.1 != id) }
+    | some (.tuple _) => some runtime
+    | _ => none
+
+private def yulMemoryStructValues (fields : List Ty) (bytes : List Byte) : Option (List Value) :=
+  fields.zipIdx.mapM fun (ty, index) => do
+    let field := (bytes.drop (wordBytes * index)).take wordBytes
+    let word := bytesToWordBE field
+    match ty with
+    | .bool => some (.word (if word == 0 then 0 else 1))
+    | .address => some (.word (word % 2 ^ 160))
+    | .fixedBytes size => some (.fixedBytes size (bytesToWordBE (field.take size)))
+    | _ => (abiDecodeValueAtWithFuel? (Ty.abiDecodeFuel ty) bytes index ty).toOption
+
+private def Runtime.seedYulStructs (runtime : Runtime) (memory : InlineYul.Memory) :
+    Option InlineYul.Memory :=
+  runtime.yulStructLayouts.foldlM (fun memory (id, fields) => do
+    let address ← runtime.memoryAddresses.lookup id
+    let value ← runtime.loadMemory? id
+    let bytes ← abiEncodeStaticValue? (.tuple fields) value
+    let retained := (address, bytes.length) :: memory.retainedStructs
+    let memory := { memory with retainedStructs := retained }
+    match runtime.yulStructSnapshots.lookup id with
+    | none => (memory.writeBytes address bytes).toOption
+    | some before =>
+        -- Preserve raw Yul bytes in fields Solidity has not changed since the last block.
+        (List.range fields.length).foldlM (fun memory index =>
+          let offset := wordBytes * index
+          let word := (bytes.drop offset).take wordBytes
+          if word == (before.drop offset).take wordBytes then some memory
+          else (memory.writeBytes (address + offset) word).toOption
+        ) memory
+  ) memory
+
+private def Runtime.storeYulStruct (runtime : Runtime) (id : Nat) (fields : List Ty)
+    (bytes : List Byte) : Option Runtime := do
+  let values ← yulMemoryStructValues fields bytes
+  let value := Value.tuple values
+  let snapshot ← abiEncodeStaticValue? (.tuple fields) value
+  some { runtime with
+    memory := MemoryMap.insertLoop runtime.memory id value
+    yulStructSnapshots := (id, snapshot) :: runtime.yulStructSnapshots.filter (·.1 != id) }
+
+private def Runtime.persistYulStructs (runtime : Runtime) (memory : InlineYul.Memory) :
+    Option Runtime :=
+  runtime.yulStructLayouts.foldlM (fun current (id, fields) => do
+    let address ← current.memoryAddresses.lookup id
+    let bytes ← (memory.readBytes address (wordBytes * fields.length)).toOption
+    current.storeYulStruct id fields bytes
+  ) runtime
+
+private def Runtime.adoptYulStruct (runtime : Runtime) (memory : InlineYul.Memory)
+    (name : String) (address : Word) (fields : List Ty) : Option Runtime := do
+  if address == Shared.wordModulus then some runtime
+  else
+    match runtime.memoryAddresses.find? (fun (_, base) => base == address) with
+    | some (id, _) =>
+        let layout ← runtime.yulStructLayouts.lookup id
+        if layout == fields then runtime.assignLocalRaw? name (.memoryRef id) else none
+    | none =>
+        let size := wordBytes * fields.length
+        if address < 0x80 || memory.freePointer < address + size then none
+        else
+          let overlaps := runtime.memoryAddresses.any fun (id, base) =>
+            match runtime.loadMemory? id with
+            | some value => address < base + value.memoryAllocationBytes && base < address + size
+            | none => true
+          if overlaps then none
+          else
+            let bytes ← (memory.readBytes address size).toOption
+            let id := runtime.nextMemory
+            let updated ← runtime.storeYulStruct id fields bytes
+            let updated := { updated with
+              memoryAddresses := (id, address) :: updated.memoryAddresses
+              yulStructLayouts := (id, fields) :: updated.yulStructLayouts
+              nextMemory := id + 1 }
+            updated.assignLocalRaw? name (.memoryRef id)
+
 private def evalInlineYul (context : Context) (runtime : Runtime)
-    (assembly : InlineYul.Block) (slotLayouts : List (Nat × StorageLayout)) : SolI Result := do
+    (assembly : InlineYul.Block) (slotLayouts : List (Nat × StorageLayout))
+    (memoryLayouts : List (Nat × List Ty)) : SolI Result := do
+  let some runtime := memoryLayouts.foldlM (fun current (index, fields) => do
+      let name ← assembly.externals[index]?
+      current.registerYulStruct name fields) runtime
+    | return .reverted runtime .typeMismatch
   let inputs : Except RevertData _ := assembly.externals.zipIdx.mapM fun (name, index) => do
     if assembly.storageSlots.contains index then
       if (slotLayouts.lookup index).isNone then .error .typeMismatch
@@ -10057,6 +10155,16 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
       else
         -- A word-sized result can never equal the unwritten sentinel.
         pure (Shared.wordModulus, none)
+    else if assembly.memoryStructs.contains index then
+      if (memoryLayouts.lookup index).isNone then .error .typeMismatch
+      else
+        match runtime.lookupLocal? name with
+        | some (.memoryRef id) =>
+            match runtime.memoryAddresses.lookup id with
+            | some address => pure (address, none)
+            | none => .error .typeMismatch
+        | some (.tuple _) => pure (Shared.wordModulus, none)
+        | _ => .error .typeMismatch
     else if assembly.calldataPointers.contains index then
       match runtime.lookupLocal? name with
       | some (.abiLazy (.calldataPointer offset) _) => pure (offset, none)
@@ -10075,6 +10183,8 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
           freePointer := runtime.nextMemoryByte
           temporary := runtime.yulTemporaryMemory
           allocated := allocations.map Prod.snd }
+      let some memory := runtime.seedYulStructs memory
+        | return .reverted runtime .typeMismatch
       let (outcome, updated) ← (InlineYul.runWith (inlineYulHost context)
         assembly.body (inputs.map Prod.fst).toArray memory runtime.returndata).run runtime
       match outcome with
@@ -10091,6 +10201,7 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
           let result : Option Runtime := do
             let updated ← allocations.foldlM (persistYulAllocation memory)
               { updated with scratch := memory.scratch, yulTemporaryMemory := memory.temporary }
+            let updated ← updated.persistYulStructs memory
             if memory.freePointer != updated.nextMemoryByte &&
                 !updated.acceptsYulFreePointer memory.freePointer then none
             else
@@ -10101,10 +10212,13 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
                     if word == Shared.wordModulus then some current
                     else current.assignStorageRefValue? name (.storageSlotRef word layout)
                 | none =>
-                    let value := match current.lookupLocal? name with
-                      | some (.fixedBytes 32 _) => Value.fixedBytes 32 word
-                      | _ => Value.word word
-                    current.assignLocalRaw? name value) updated
+                    match memoryLayouts.lookup index with
+                    | some fields => current.adoptYulStruct memory name word fields
+                    | none =>
+                        let value := match current.lookupLocal? name with
+                          | some (.fixedBytes 32 _) => Value.fixedBytes 32 word
+                          | _ => Value.word word
+                        current.assignLocalRaw? name value) updated
           match result with
           | some finalRuntime => pure (.normal finalRuntime)
           | none => pure (.reverted updated .typeMismatch)
@@ -10118,7 +10232,7 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
   | fuel + 1 => fun stmt =>
       match stmt with
       | Stmt.skip => pure (Result.normal runtime)
-      | Stmt.inlineYul assembly layouts => evalInlineYul context runtime assembly layouts
+      | Stmt.inlineYul assembly slots structs => evalInlineYul context runtime assembly slots structs
       | Stmt.block body => do
           let result ← Stmt.evalList fuel table context runtime.pushScope body
           pure (result.mapRuntime Runtime.popScope)

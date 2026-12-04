@@ -437,6 +437,30 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn('externals := ["prefix", "pair", "result"], calldataPointers := [1]', lean)
         self.assertIn('.calldataCopy (.read (.local "ptr")) (.read (.external 1))', lean)
 
+    def test_imports_native_memory_struct_aliases(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract MemoryFixture {
+                struct Cell { uint256 value; }
+                function copy(Cell memory input) external pure returns (Cell memory result) {
+                    assembly ("memory-safe") {
+                        let ptr := mload(0x40)
+                        mcopy(ptr, input, 32)
+                        result := ptr
+                        mstore(0x40, add(ptr, 32))
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Memory.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Memory.sol", "MemoryFixture")
+        lean = importer.render_module(ast, "Memory.sol", "MemoryFixture", "DirectImport", True)
+        self.assertIn('externals := ["input", "result"], memoryStructs := [0, 1]', lean)
+        self.assertIn('.mcopy (.read (.local "ptr")) (.read (.external 0)) (.literal 32)', lean)
+
     def test_imports_bytes_memory_and_contract_bindings(self):
         source = """
             pragma solidity ^0.8.28;
