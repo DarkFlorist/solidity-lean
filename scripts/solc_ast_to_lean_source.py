@@ -1713,6 +1713,10 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
                     constructor = {"returndatacopy": "returndataCopy", "calldatacopy": "calldataCopy"}.get(builtin, builtin)
                     body.append(f".{constructor} " + " ".join(map(expr, arguments)))
                     continue
+                if builtin in {"log0", "log1", "log2", "log3", "log4"} and len(arguments) == 2 + int(builtin[-1]):
+                    offset, size, *topics = map(expr, arguments)
+                    body.append(f".log {offset} {size} {lean_list(topics)}")
+                    continue
                 if builtin not in {"mstore", "mstore8", "revert", "return"} or len(arguments) != 2:
                     reject(f"unsupported statement builtin {builtin!r}")
                 offset, operand = arguments

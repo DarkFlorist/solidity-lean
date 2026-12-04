@@ -9549,6 +9549,11 @@ def BindingDecl.bindArgs? :
 def Runtime.withFrame (runtime : Runtime) (frame : Frame) : Runtime :=
   { runtime with locals := frame :: runtime.locals }
 
+private def Runtime.appendEvent (runtime : Runtime) (event : Event) : Runtime :=
+  { runtime with state := { runtime.state with
+      events := SolidCore.Solidity.Shared.Log.append runtime.state.events event
+      worldMutatedSinceAdoption := true } }
+
 def Runtime.emitEvent (context : Context)
     (runtime : Runtime) (name : String) (values : List Value) :
     Except RevertData Runtime :=
@@ -9572,11 +9577,7 @@ def Runtime.emitEvent (context : Context)
     return { name, indexed := encoded.indexedValues, data := encoded.dataValues, topics := encoded.topics, dataBytes := encoded.dataBytes }
   match event? with
   | some event =>
-      Except.ok
-        { runtime with
-          state := { runtime.state with
-            events := SolidCore.Solidity.Shared.Log.append runtime.state.events event
-            worldMutatedSinceAdoption := true } }
+      Except.ok (runtime.appendEvent event)
   | none => Except.error RevertData.typeMismatch
 
 def externalErrorSelector : Word := 0x08c379a0
@@ -9976,7 +9977,16 @@ private def inlineYulHost (context : Context) : InlineYul.Host (StateT Runtime S
       let response : InlineYul.CreateResponse :=
         { address := if created.success then created.address % (2 ^ 160) else 0
           returndata := if created.success then [] else created.output }
-      pure (response, updated.recordExternalInteraction (.contractCreation created)) }
+      pure (response, updated.recordExternalInteraction (.contractCreation created))
+    log := fun topics bytes runtime => do
+      let data := Value.bytes bytes
+      let event : Event :=
+        { name := "#yul.log" ++ toString topics.length
+          indexed := topics.map Value.word
+          data := [data]
+          topics
+          dataBytes := bytes }
+      pure ((), runtime.appendEvent event) }
 
 private def inlineYulBinding (runtime : Runtime) (name : String) :
     Except RevertData (Word × Option (Nat × Nat × List Byte)) := do

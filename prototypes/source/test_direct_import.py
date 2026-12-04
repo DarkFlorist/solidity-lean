@@ -299,6 +299,27 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn('externals := ["leaves", "count"]', lean)
         self.assertIn(".mstore (.read (.external 0)) (.read (.external 1))", lean)
 
+    def test_imports_native_logs(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract LogFixture {
+                function publish(bytes memory data, uint256 signature) external {
+                    assembly ("memory-safe") {
+                        log4(add(data, 32), mload(data), signature, 2, 3, 4)
+                        log0(0, 0)
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Log.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Log.sol", "LogFixture")
+        lean = importer.render_module(ast, "Log.sol", "LogFixture", "DirectImport", True)
+        self.assertIn("[(.read (.external 1)), (.literal 2), (.literal 3), (.literal 4)]", lean)
+        self.assertIn(".log (.literal 0) (.literal 0) []", lean)
+
     def test_imports_bytes_memory_and_contract_bindings(self):
         source = """
             pragma solidity ^0.8.28;

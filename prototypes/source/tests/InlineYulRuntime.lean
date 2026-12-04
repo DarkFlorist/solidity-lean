@@ -365,3 +365,34 @@ private def checksArrayLengthWrite (size : Nat) : Bool :=
 #guard checksArrayLengthWrite 1
 #guard checksArrayLengthWrite 2
 #guard checksArrayLengthWrite 3
+
+private def checksNativeLogs : Bool :=
+  let context := { Context.empty with self := 0xbeef }
+  let (rt, data) := (Runtime.ofState State.empty).allocMemory (.bytes [0xde, 0xad])
+  let rt := rt.declareLocal "data" data
+  let ptr := InlineYul.Expr.read (.external 0)
+  let assembly : InlineYul.Block :=
+    { externals := ["data"]
+      body :=
+        [.log (.binary .add ptr (.literal 32)) (.mload ptr)
+           [.literal (2 ^ 256 - 1), .literal 2, .literal 3, .literal 4],
+         .log (.literal (2 ^ 256 - 1)) (.literal 0) []] }
+  match SolI.runFromContext 1 context (Stmt.eval 1 [] context rt (.inlineYul assembly)) with
+  | .ok (.normal out) =>
+      match out.state.canonicalLogEntries context.self with
+      | [first, second] =>
+          first.address == 0xbeef && first.topics == [2 ^ 256 - 1, 2, 3, 4] &&
+          first.data == [0xde, 0xad] &&
+          second.address == 0xbeef && second.topics.isEmpty && second.data.isEmpty
+      | _ => false
+  | _ => false
+
+#guard checksNativeLogs
+
+private def invalidLog : InlineYul.Block :=
+  { externals := []
+    body := [.log (.literal 0) (.literal 0) (List.replicate 5 (.literal 0))] }
+
+#guard match invalidLog.check with
+  | .error (.invalidTopicCount 5) => true
+  | _ => false

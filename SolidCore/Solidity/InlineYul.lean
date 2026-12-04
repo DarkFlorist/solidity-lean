@@ -59,6 +59,7 @@ inductive Stmt where
   | mcopy (target offset size : Expr)
   | calldataCopy (target offset size : Expr)
   | extcodecopy (account target offset size : Expr)
+  | log (offset size : Expr) (topics : List Expr)
   | returnBytes (offset size : Expr)
   | revert (offset size : Expr)
   | returndataCopy (target offset size : Expr)
@@ -79,6 +80,7 @@ inductive Error where
   | memoryBounds (offset size : Nat)
   | unavailableHost
   | returndataBounds
+  | invalidTopicCount (count : Nat)
   | exhaustedTraversal
   deriving Repr
 
@@ -206,6 +208,7 @@ structure Host (m : Type → Type) where
   call : CallRequest → m CallResponse
   code : Word → m (List Nat)
   create : CreateRequest → m CreateResponse
+  log : List Word → List Nat → m Unit
 
 private abbrev EvalM (m : Type → Type) := StateT Frame (ExceptT Error m)
 
@@ -396,6 +399,13 @@ private def checkStmts (externals : Nat) :
           offset.check externals locals
           size.check externals locals
           checkStmts externals fuel locals rest
+      | .log offset size topics => do
+          if topics.length > 4 then throw (.invalidTopicCount topics.length)
+          offset.check externals locals
+          size.check externals locals
+          for topic in topics do
+            topic.check externals locals
+          checkStmts externals fuel locals rest
       | .ifThen condition body =>
           condition.check externals locals
           checkStmts externals fuel locals body
@@ -453,6 +463,7 @@ def Block.hostEffect (assembly : Block) : Nat :=
       | .returndataCopy target offset size | .mcopy target offset size
       | .calldataCopy target offset size =>
           max target.hostEffect (max offset.hostEffect size.hostEffect)
+      | .log .. => 2
       | .extcodecopy account target offset size =>
           max 1 (max account.hostEffect (max target.hostEffect (max offset.hostEffect size.hostEffect))))) 0
 
@@ -550,6 +561,13 @@ private def evalStmts [Monad m] (host : Host m) :
           let memory ← fromExcept (frame.memory.writeBytes target
             ((frame.returndata.drop offset).take size))
           set { frame with memory }
+      | .log offset size topics =>
+          if topics.length > 4 then throw (.invalidTopicCount topics.length)
+          let topics ← topics.reverse.mapM (Expr.eval host)
+          let size ← size.eval host
+          let offset ← offset.eval host
+          let bytes ← fromExcept ((← get).memory.bufferSlice offset size)
+          hostAction (host.log topics.reverse bytes)
       | .ifThen condition body =>
           let condition ← condition.eval host
           if condition != 0 then
@@ -575,7 +593,8 @@ def run (stmts : List Stmt) (externals : Array Word) (memory : Memory := {}) :
     { gas := .error .unavailableHost
       call := fun _ => .error .unavailableHost
       code := fun _ => .error .unavailableHost
-      create := fun _ => .error .unavailableHost }
+      create := fun _ => .error .unavailableHost
+      log := fun _ _ => .error .unavailableHost }
     stmts externals memory >>= id
 
 end SolidCore.Solidity.InlineYul

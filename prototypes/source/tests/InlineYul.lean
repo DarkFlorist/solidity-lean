@@ -80,7 +80,8 @@ private def testHost : Host (StateM (List CallRequest)) :=
       modify (request :: ·)
       pure { success := false, output := [0xab] }
     code := fun _ => pure []
-    create := fun _ => pure { address := 0, returndata := [] } }
+    create := fun _ => pure { address := 0, returndata := [] }
+    log := fun _ _ => pure () }
 
 #guard match (runWith testHost bufferedCall #[1]).run [] with
   | (.ok (.normal bindings memory), [request]) =>
