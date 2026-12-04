@@ -501,14 +501,62 @@ def run_solc_ast(solc: str, path: Path) -> tuple[str, dict[str, Any]]:
     output = (_CACHE.cached("solc-ast", {"tool": identity, "request": request},
                            lambda: _compile_solc_request(solc, request))
               if identity is not None else _compile_solc_request(solc, request))
-    sources = output.get("sources")
     name = source_key(path)
+    return name, source_ast(output, name)
+
+
+def source_ast(output: dict[str, Any], name: str) -> dict[str, Any]:
+    sources = output.get("sources")
     if not isinstance(sources, dict) or name not in sources:
         fail(f"solc output did not contain source {name!r}")
     ast = sources[name].get("ast")
     if not isinstance(ast, dict):
         fail(f"solc output for {name!r} did not contain an AST")
-    return name, ast
+    return ast
+
+
+def read_standard_json_output(path: Path) -> dict[str, Any]:
+    try:
+        output = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        fail(f"cannot read solc output {path}: {exc}")
+    if not isinstance(output, dict):
+        fail("expected a solc standard JSON output object")
+    for diagnostic in output.get("errors", []):
+        if diagnostic.get("severity") == "error":
+            fail(diagnostic.get("formattedMessage") or diagnostic["message"])
+    return output
+
+
+def audit_direct_import(output: dict[str, Any], analyzed_solc_028: bool) -> list[dict[str, Any]]:
+    """Try the existing renderer on each original declaration, without projection."""
+    sources = output.get("sources")
+    if not isinstance(sources, dict) or not sources:
+        fail("solc output did not contain any sources")
+    rows = []
+    for name in sorted(sources):
+        ast = source_ast(output, name)
+        for declaration in contract_definitions(ast):
+            contract = declaration["name"]
+            row = {
+                "source": name,
+                "name": contract,
+                "declarationId": declaration["id"],
+                "src": declaration["src"],
+                "kind": declaration["contractKind"],
+                "abstract": declaration.get("abstract", False),
+            }
+            try:
+                render_module(
+                    ast, name, contract, "SolidCore.Solidity.DirectImportAudit", True,
+                    analyzed_solc_028=analyzed_solc_028,
+                )
+            except ImportError as exc:
+                row.update(stage="import", error=str(exc))
+            else:
+                row.update(stage="rendered")
+            rows.append(row)
+    return rows
 
 
 def find_contract(ast: dict[str, Any], contract_name: str) -> dict[str, Any]:
@@ -2217,6 +2265,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("source", type=Path)
     parser.add_argument("--contract")
     parser.add_argument("--solc", default="solc")
+    input_mode = parser.add_mutually_exclusive_group()
+    input_mode.add_argument(
+        "--source-unit",
+        help="read the positional file as solc standard JSON output and select this source key",
+    )
+    input_mode.add_argument(
+        "--audit-direct-import",
+        action="store_true",
+        help="report renderer results for every declaration in solc standard JSON output",
+    )
+    parser.add_argument("--analyzed-solc-028", action="store_true")
     parser.add_argument(
         "--namespace",
         default="SolidCore.Solidity.SolcAstImport.Generated",
@@ -2242,9 +2301,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        solc = resolve_executable(args.solc)
         source = args.source.resolve()
-        source_name, ast = run_solc_ast(solc, source)
+        if args.audit_direct_import:
+            output = read_standard_json_output(source)
+            print(json.dumps(audit_direct_import(output, args.analyzed_solc_028), indent=2))
+            return 0
+        if args.source_unit is not None:
+            source_name = args.source_unit
+            ast = source_ast(read_standard_json_output(source), source_name)
+        else:
+            source_name, ast = run_solc_ast(resolve_executable(args.solc), source)
         if args.audit_coverage:
             print(json.dumps(frontend_coverage(ast), indent=2, sort_keys=True))
             return 0
@@ -2257,6 +2323,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.contract,
                 args.namespace,
                 args.body_only,
+                analyzed_solc_028=args.analyzed_solc_028,
             ),
             end="",
         )
