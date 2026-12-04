@@ -183,6 +183,25 @@ class DirectImportTests(unittest.TestCase):
         with self.assertRaisesRegex(importer.ImportError, "mstore overlaps the reserved memory words"):
             render(source.replace("mstore(32, code)", "mstore(33, code)"))
 
+    def test_imports_free_memory_pointer_store(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract MemoryFixture {
+                function advance(uint256 count) external pure {
+                    assembly ("memory-safe") {
+                        mstore(0x40, add(mload(0x40), count))
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Memory.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Memory.sol", "MemoryFixture")
+        lean = importer.render_module(ast, "Memory.sol", "MemoryFixture", "DirectImport", True)
+        self.assertIn(".mstore (.literal 64) (.binary .add (.mload (.literal 64))", lean)
+
     def test_imports_computed_temporary_memory_offsets(self):
         source = """
             pragma solidity ^0.8.28;

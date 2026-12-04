@@ -430,3 +430,29 @@ private def cloneBindings : InlineYul.Block :=
   match SolI.runFromContext 1 Context.empty (Stmt.eval 1 [] Context.empty rt (.inlineYul assembly)) with
   | .ok (.reverted _ (.exceptional .invalidOpcode)) => assembly.alwaysReverts
   | _ => false
+
+private def checksModExpBytesReclaim : Bool :=
+  let encoded := wordToBytesBE 32 1 ++ wordToBytesBE 32 1 ++ wordToBytesBE 32 1 ++ [2, 5, 13]
+  let (rt, result) := (Runtime.ofState State.empty).allocMemory (.bytes encoded)
+  let rt := (rt.declareLocal "result" result).declareLocal "success" (.word 0)
+  let context := { Context.empty with gasleft := 100000 }
+  let dataPtr := InlineYul.Expr.read (.local "dataPtr")
+  let assembly : InlineYul.Block :=
+    { externals := ["result", "success"]
+      body :=
+        [.declare "dataPtr" (.binary .add (.read (.external 0)) (.literal 32)),
+         .assign (.external 1) (.staticcall .gas (.literal 5) dataPtr
+           (.mload (.read (.external 0))) dataPtr (.literal 1)),
+         .mstore (.read (.external 0)) (.literal 1),
+         .mstore (.literal 64) (.binary .add dataPtr (.literal 1))] }
+  match SolI.runFromContext 4 context (Stmt.eval 1 [] context rt (.inlineYul assembly)) with
+  | .ok (.normal out) =>
+      let endAddress := 0xa1
+      let (out, next) := out.allocMemory (.bytes [0xee])
+      match out.lookupLocal? "success", out.derefMemoryValue result, out.derefMemoryValue next with
+      | some (.word 1), .ok (.bytes [6]), .ok (.bytes [0xee]) =>
+          out.memoryAddresses.lookup 1 == some endAddress
+      | _, _, _ => false
+  | _ => false
+
+#guard checksModExpBytesReclaim

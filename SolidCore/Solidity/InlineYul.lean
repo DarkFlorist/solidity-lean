@@ -106,18 +106,26 @@ private def Memory.readAllocated? (memory : Memory) (offset size : Nat) :
       some ((bytes.drop (offset - base)).take size)
     else none
 
+private def Memory.temporaryStart (memory : Memory) : Nat :=
+  memory.temporary.foldl (fun low (address, _) => min low address) memory.freePointer
+
+private def Memory.overlapsAllocation (memory : Memory) (offset size : Nat) : Bool :=
+  memory.allocated.any fun (base, bytes) =>
+    offset < base + bytes.length && base < offset + size
+
 def Memory.readBytes (memory : Memory) (offset size : Nat) : Except Error (List Nat) :=
   if size == 0 then pure []
   else if offset + size ≤ 0x80 then
     let reserved := paddedPrefix scratchSize memory.scratch ++
       Precompile.wordBytesBE memory.freePointer ++ List.replicate 32 0
     pure ((reserved.drop offset).take size)
-  else if max 0x80 memory.freePointer ≤ offset then
-    pure ((List.range size).map fun i => (memory.temporary.lookup (offset + i)).getD 0)
   else
     match memory.readAllocated? offset size with
     | some bytes => pure bytes
-    | none => throw (.memoryBounds offset size)
+    | none =>
+        if max 0x80 memory.temporaryStart ≤ offset && !memory.overlapsAllocation offset size then
+          pure ((List.range size).map fun i => (memory.temporary.lookup (offset + i)).getD 0)
+        else throw (.memoryBounds offset size)
 
 def Memory.readWord (memory : Memory) (offset : Nat) : Except Error Word :=
   Precompile.bytesToWordBE <$> memory.readBytes offset 32
@@ -127,7 +135,7 @@ private def inAllocation (offset size : Nat) (region : Nat × List Nat) : Bool :
 
 private def Memory.writable (memory : Memory) (offset size : Nat) : Bool :=
   size == 0 || offset + size ≤ scratchSize ||
-    max 0x80 memory.freePointer ≤ offset ||
+    max 0x80 memory.temporaryStart ≤ offset ||
     memory.allocated.any (inAllocation offset size)
 
 /-- Bound bulk copies before allocating their zero padding. -/
@@ -141,7 +149,7 @@ def Memory.writeBytes (memory : Memory) (offset : Nat) (bytes : List Nat) : Exce
   else if finish ≤ scratchSize then
     pure { memory with scratch := paddedPrefix offset memory.scratch ++
       bytes ++ memory.scratch.drop finish }
-  else if max 0x80 memory.freePointer ≤ offset then
+  else if !memory.allocated.any (inAllocation offset bytes.length) then
     let written := bytes.zipIdx.map fun (byte, i) => (offset + i, byte)
     let previous := memory.temporary.filter fun (address, _) =>
       address < offset || finish ≤ address
@@ -155,7 +163,10 @@ def Memory.writeBytes (memory : Memory) (offset : Nat) (bytes : List Nat) : Exce
     pure { memory with allocated }
 
 def Memory.writeWord (memory : Memory) (offset : Nat) (word : Word) : Except Error Memory :=
-  memory.writeBytes offset (Precompile.wordBytesBE word)
+  if offset == 0x40 then
+    if 0x80 ≤ word && word ≤ 2 ^ 25 then pure { memory with freePointer := word }
+    else throw (.memoryBounds word 0)
+  else memory.writeBytes offset (Precompile.wordBytesBE word)
 
 private structure Frame where
   locals : Bindings := []
@@ -233,7 +244,7 @@ temporary extent. Gaps within either extent are zero-filled. -/
 private def Memory.bufferAvailable (memory : Memory) (offset size : Word) : Bool :=
   let finish := memory.temporary.foldl (fun hi (address, _) => max hi (address + 1)) 0
   size == 0 || offset + size ≤ 0x80 ||
-    (max 0x80 memory.freePointer ≤ offset &&
+    (max 0x80 memory.temporaryStart ≤ offset &&
       offset + size ≤ finish && size ≤ memory.temporary.length) ||
     memory.allocated.any (inAllocation offset size)
 

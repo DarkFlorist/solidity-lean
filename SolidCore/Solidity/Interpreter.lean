@@ -1348,11 +1348,14 @@ def Runtime.loadMemory? (runtime : Runtime) (id : Nat) : Option Value :=
 def Runtime.allocMemory (runtime : Runtime) (value : Value) :
     Runtime × Value :=
   let id := runtime.nextMemory
+  let endAddress := runtime.nextMemoryByte + value.memoryAllocationBytes
   ( { runtime with
       memory := MemoryMap.insertLoop runtime.memory id value
       memoryAddresses := (id, runtime.nextMemoryByte) :: runtime.memoryAddresses
       nextMemory := id + 1
-      nextMemoryByte := runtime.nextMemoryByte + value.memoryAllocationBytes }
+      nextMemoryByte := endAddress
+      yulTemporaryMemory := runtime.yulTemporaryMemory.filter fun (address, _) =>
+        address < runtime.nextMemoryByte || endAddress ≤ address }
   , Value.memoryRef id )
 
 def Runtime.derefMemoryValue (runtime : Runtime) (value : Value) :
@@ -10000,6 +10003,11 @@ private def inlineYulBinding (runtime : Runtime) (name : String) :
           let tail := (runtime.yulBytesTails.lookup id).getD
             (List.replicate (memoryRoundUpWord bytes.length - bytes.length) 0)
           let encoded := wordToBytesBE wordBytes bytes.length ++ bytes ++ tail
+          -- A later Solidity allocation may reuse the padding reclaimed by Yul.
+          let limit := runtime.memoryAddresses.foldl
+            (fun limit (_, start) => if address < start then min limit (start - address) else limit)
+            encoded.length
+          let encoded := encoded.take limit
           pure (address, some (id, address, encoded))
       | some address, some (.dynamicArray values) =>
           -- Expose only the length word. Array elements remain typed memory objects.
@@ -10027,6 +10035,13 @@ private def persistYulAllocation (memory : InlineYul.Memory) (runtime : Runtime)
         else some { runtime with
           memory := MemoryMap.insertLoop runtime.memory id (.dynamicArray (values.take size)) }
     | _ => none
+
+private def Runtime.acceptsYulFreePointer (runtime : Runtime) (pointer : Nat) : Bool :=
+  runtime.memoryAddresses.all fun (id, address) =>
+    match runtime.loadMemory? id with
+    | some (.bytes bytes) => address + wordBytes + bytes.length ≤ pointer
+    | some value => address + value.memoryAllocationBytes ≤ pointer
+    | none => false
 
 private def evalInlineYul (context : Context) (runtime : Runtime)
     (assembly : InlineYul.Block) : SolI Result := do
@@ -10060,8 +10075,12 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
           let result : Option Runtime := do
             let updated ← allocations.foldlM (persistYulAllocation memory)
               { updated with scratch := memory.scratch, yulTemporaryMemory := memory.temporary }
-            writes.foldlM (fun current ((name, word), _) =>
-              current.assignLocalRaw? name (.word word)) updated
+            if memory.freePointer != updated.nextMemoryByte &&
+                !updated.acceptsYulFreePointer memory.freePointer then none
+            else
+              let updated := { updated with nextMemoryByte := memory.freePointer }
+              writes.foldlM (fun current ((name, word), _) =>
+                current.assignLocalRaw? name (.word word)) updated
           match result with
           | some finalRuntime => pure (.normal finalRuntime)
           | none => pure (.reverted updated .typeMismatch)
