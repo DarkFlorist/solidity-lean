@@ -103,6 +103,36 @@ class DirectImportTests(unittest.TestCase):
             self.assertIn(f'Ty.user ({{ segments := ["#source:{unit}:Token"] }})', lean)
         self.assertNotIn('Ty.user ({ segments := ["Token"] })', lean)
 
+    def test_resolves_free_declarations_through_import_aliases(self):
+        sources = {
+            "App.sol": '''
+                pragma solidity ^0.8.28;
+                import {increase as bump} from "./Helpers.sol";
+                import * as Helpers from "./Helpers.sol";
+                contract App {
+                    function value() external pure returns (uint256) {
+                        Helpers.Pair memory p = Helpers.Pair(Helpers.START);
+                        return bump(p.value);
+                    }
+                }
+            ''',
+            "Helpers.sol": '''
+                pragma solidity ^0.8.28;
+                struct Pair { uint256 value; }
+                uint256 constant START = 7;
+                function increase(uint256 n) pure returns (uint256) { return n + 1; }
+            ''',
+        }
+        output = compile_solc(self.compiler, sources, {"*": {"": ["ast"]}})
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("App.sol", "App")
+        lean = importer.render_module(ast, "App.sol", "App", "DirectImport", True)
+        self.assertIn('Ty.user ({ segments := ["Pair"] })', lean)
+        self.assertIn('Expr.ident "START"', lean)
+        self.assertIn('Expr.ident "increase"', lean)
+        self.assertNotIn('Expr.ident "Helpers"', lean)
+        self.assertNotIn('Expr.ident "bump"', lean)
+
     def test_imports_yul_word_bindings_without_solidity_rewrites(self):
         source = """
             pragma solidity ^0.8.28;

@@ -45,7 +45,7 @@ YUL_WORD_BINDINGS_BY_ID: dict[int, str] = {}
 CONTRACT_NAMES_BY_ID: dict[int, str] = {}
 TYPE_PATHS_BY_ID: dict[int, tuple[str, str]] = {}
 SOURCE_NAMESPACE_IDS: set[int] = set()
-TOP_LEVEL_IDS: set[int] = set()
+TOP_LEVEL_NAMES_BY_ID: dict[int, str] = {}
 
 
 SUPPORTED_NODE_TYPES: set[str] = {'Assignment', 'ArrayTypeName', 'BinaryOperation', 'Block', 'Break', 'Conditional', 'Continue', 'ContractDefinition', 'DoWhileStatement', 'ElementaryTypeName', 'ElementaryTypeNameExpression', 'EmitStatement', 'EnumDefinition', 'EnumValue', 'ErrorDefinition', 'EventDefinition', 'ExpressionStatement', 'ForStatement', 'FunctionCall', 'FunctionCallOptions', 'FunctionDefinition', 'FunctionTypeName', 'Identifier', 'IdentifierPath', 'IfStatement', 'IndexAccess', 'IndexRangeAccess', 'InheritanceSpecifier', 'Literal', 'Mapping', 'MemberAccess', 'ModifierDefinition', 'ModifierInvocation', 'NewExpression', 'OverrideSpecifier', 'ParameterList', 'PlaceholderStatement', 'PragmaDirective', 'Return', 'RevertStatement', 'SourceUnit', 'StructDefinition', 'TupleExpression', 'TryCatchClause', 'TryStatement', 'UncheckedBlock', 'UnaryOperation', 'UserDefinedTypeName', 'UserDefinedValueTypeDefinition', 'UsingForDirective', 'VariableDeclaration', 'VariableDeclarationStatement', 'WhileStatement'}
@@ -147,8 +147,8 @@ def path_from_node(node: dict[str, Any]) -> str:
 def node_path_segments(node: dict[str, Any]) -> list[str]:
     path_node = node.get("pathNode", {})
     ref = node.get("referencedDeclaration", path_node.get("referencedDeclaration"))
-    if ref in CONTRACT_NAMES_BY_ID:
-        return [CONTRACT_NAMES_BY_ID[ref]]
+    if ref in TOP_LEVEL_NAMES_BY_ID:
+        return [TOP_LEVEL_NAMES_BY_ID[ref]]
     if ref in SOURCE_NAMESPACE_IDS:
         fail("unsupported source-unit member access")
     node_type = node.get("nodeType")
@@ -159,8 +159,6 @@ def node_path_segments(node: dict[str, Any]) -> list[str]:
         path = TYPE_PATHS_BY_ID.get(ref)
         if path is not None and ("." in name or path[0].startswith("#source:")):
             return list(path)
-        if "." in name and ref in TOP_LEVEL_IDS:
-            fail(f"unsupported qualified reference to non-contract declaration {name!r}")
         return name.split(".")
     if node_type == "MemberAccess":
         expression = node.get("expression")
@@ -623,12 +621,6 @@ class AnalyzedSourceGraph:
             for node in self.units[name]["nodes"]:
                 kind = node["nodeType"]
                 if kind == "ImportDirective":
-                    for alias in node.get("symbolAliases", []):
-                        foreign = alias["foreign"]
-                        ref = foreign.get("referencedDeclaration")
-                        if alias.get("local") not in (None, foreign["name"]) and ref in used:
-                            if self.declarations[ref][1]["nodeType"] != "ContractDefinition":
-                                fail(f"{name}: alias of a non-contract declaration requires source-unit scopes")
                     continue
                 if kind == "UsingForDirective":
                     fail(f"{name}: source-unit using directives require source-unit scopes")
@@ -1317,7 +1309,7 @@ def expr_from_node(node: dict[str, Any]) -> str:
             fail(f"unsupported source-unit member access through {name!r}")
         if is_type_expression_node(node):
             return f"Expr.typeName ({type_from_expression_node(node)})"
-        name = CONTRACT_NAMES_BY_ID.get(node.get("referencedDeclaration"), name)
+        name = TOP_LEVEL_NAMES_BY_ID.get(node.get("referencedDeclaration"), name)
         return f"Expr.ident {lean_string(name)}"
     if node_type == "Literal":
         kind = node.get("kind")
@@ -1519,6 +1511,11 @@ def expr_from_node(node: dict[str, Any]) -> str:
         # shape used by the unqualified enum-value form.
         if is_type_expression_node(node):
             return "Expr.typeName (" + type_from_expression_node(node) + ")"
+        if expression.get("referencedDeclaration") in SOURCE_NAMESPACE_IDS:
+            name = TOP_LEVEL_NAMES_BY_ID.get(node.get("referencedDeclaration"))
+            if name is None:
+                fail(f"unresolved source-unit member {member!r}")
+            return f"Expr.ident {lean_string(name)}"
         return f"Expr.member ({expr_from_node(expression)}) {lean_string(member)}"
     if node_type == "IndexAccess":
         base = node.get("baseExpression")
@@ -2489,10 +2486,18 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
     global CONTRACT_NAMES_BY_ID
     global TYPE_PATHS_BY_ID
     global SOURCE_NAMESPACE_IDS
-    global TOP_LEVEL_IDS
+    global TOP_LEVEL_NAMES_BY_ID
     CONTRACT_NAMES_BY_ID = ast.contract_names if isinstance(ast, LinkedSourceUnit) else {}
     SOURCE_NAMESPACE_IDS = ast.source_namespace_ids if isinstance(ast, LinkedSourceUnit) else set()
-    TOP_LEVEL_IDS = {node["id"] for node in ast["nodes"]} if isinstance(ast, LinkedSourceUnit) else set()
+    TOP_LEVEL_NAMES_BY_ID = (
+        {
+            node["id"]: CONTRACT_NAMES_BY_ID.get(node["id"], node["name"])
+            for node in ast["nodes"]
+            if "name" in node
+        }
+        if isinstance(ast, LinkedSourceUnit)
+        else {}
+    )
     TYPE_PATHS_BY_ID = {
         node["id"]: (CONTRACT_NAMES_BY_ID[contract["id"]], node["name"])
         for contract in contract_definitions(ast)
