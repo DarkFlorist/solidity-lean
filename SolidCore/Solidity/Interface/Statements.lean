@@ -2611,6 +2611,29 @@ def tupleAssignBitAwareCore? (storageNames : List Name) (env : TypeEnv)
           (SolidCore.Solidity.Source.Expr.tuple coreExprs))
     else none
 
+private def externalTupleAssignmentCore? (storageNames : List Name)
+    (env : TypeEnv) (externalCallKindEnv : ExternalCallKindEnv)
+    (lhsItems : List TupleItem) (expr : Expr) : Option CoreStmt := do
+  let returnTys ← Expr.externalCallDeclaredReturnTysWithKindEnv?
+    storageNames env externalCallKindEnv expr
+  if returnTys.length != lhsItems.length then none else some ()
+  let targets ← lhsItems.mapM fun
+    | .hole => some none
+    | .value lhs => some <$> Expr.toCoreLValueWithEnv? storageNames env lhs
+  let targetTys ← lhsItems.mapM fun
+    | .hole => some none
+    | .value lhs => some <$> Expr.abiTyWithEnv? env lhs
+  Expr.externalCallWithReturnsCoreWithKindEnv?
+    (argEnvLower := Expr.externalCallArgEnvLower storageNames env)
+    storageNames env externalCallKindEnv "#externalTupleReturn" returnTys expr
+    (fun bindings =>
+      let values := (targetTys.zip bindings).map fun (ty?, binding) =>
+        let value := SolidCore.Solidity.Source.Expr.var binding.name
+        match ty? with
+        | some ty => Ty.implicitCleanupCore ty value
+        | none => value
+      .assignTuple targets (.tuple values))
+
 /-- FB1 (tuple-RHS lane cleanup), DECLARATION form `(T0 a, …) = (r0, …)`. Same
     fix as `tupleAssignBitAwareCore?`, but the per-component target type is the
     declared binding type and the pieces mirror the literal-tuple decl lowering
@@ -4088,12 +4111,19 @@ def Stmt.lowerCore? (internalFuel : Nat) (ctx? : Option StmtLoweringCtx)
                                 (SolidCore.Solidity.Source.Expr.tuple coreExprs) ]))
       | Stmt.expr
           (Expr.assign (Expr.tuple lhsItems) AssignOp.assign expr) =>
+          let rebuild := fun rhs =>
+            Stmt.expr (Expr.assign (Expr.tuple lhsItems) AssignOp.assign rhs)
           match Expr.lowLevelTupleAssignCore? storageNames env lhsItems expr with
           | some coreStmt => some coreStmt
           | none =>
-              Stmt.toCore? storageNames
-                (Stmt.expr
-                  (Expr.assign (Expr.tuple lhsItems) AssignOp.assign expr))
+              match externalTupleAssignmentCore? storageNames env externalCallKindEnv lhsItems expr with
+              | some coreStmt => some coreStmt
+              | none =>
+                  match Stmt.argPositionHoist?
+                      internalFuel storageRefEnv env externalCallKindEnv storageNames
+                      modifiers functions freeFunctions returnTys expr rebuild with
+                  | some coreStmt => some coreStmt
+                  | none => Stmt.toCore? storageNames (rebuild expr)
       | Stmt.expr
           (Expr.call
             (Expr.member (Expr.call (Expr.ident name) args) "push")

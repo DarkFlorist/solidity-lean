@@ -1686,6 +1686,16 @@
       "label": "importedContractAccepted",
       "expr": "SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedContractAccepted",
       "expect": "true"
+     },
+     {
+      "label": "checkedExecutable",
+      "expr": "(SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\").isOk",
+      "expect": "true"
+     },
+     {
+      "label": "tupleAssignmentReturns",
+      "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"tupleAssign\") SolidCore.Solidity.Source.State.empty [] with | .ok (.returned _ [.word 3, .word 6]) => true | _ => false)",
+      "expect": "true"
      }
     ]
    }

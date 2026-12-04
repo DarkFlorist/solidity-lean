@@ -47,4 +47,9 @@ contract ExtcallBinaryForgeTest {
     function testReturnBin() public view {
         require(target.returnBin(7) == 10, "return bin");
     }
+
+    function testTupleAssign() public view {
+        (uint256 a, uint256 b) = target.tupleAssign();
+        require(a == 3 && b == 6, "tuple assign");
+    }
 }

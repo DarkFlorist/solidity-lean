@@ -94,4 +94,16 @@ contract ExtcallBinaryHarnessTarget {
     function returnBin(uint256 g) external view returns (uint256) {
         return this.n() + g; // 3 + g
     }
+
+    function tupleInputs() internal pure returns (uint256[3] memory) {
+        return [uint256(1), 2, 3];
+    }
+
+    function tupleValues(uint256[3] calldata inputs) external pure returns (uint256, uint256) {
+        return (inputs[0] + inputs[1], inputs[2] * 2);
+    }
+
+    function tupleAssign() external view returns (uint256 a, uint256 b) {
+        (a, b) = this.tupleValues(tupleInputs());
+    }
 }
