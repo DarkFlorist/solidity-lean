@@ -2148,7 +2148,7 @@ def source_item_from_node(node: dict[str, Any], contract_def_names: dict[int, st
     return None
 
 
-def render_module(ast: dict[str, Any], source_name: str, contract_name: str, namespace: str, body_only: bool) -> str:
+def render_module(ast: dict[str, Any], source_name: str, contract_name: str, namespace: str, body_only: bool, *, analyzed_solc_028: bool = False) -> str:
     global FUNCTION_PARAM_COUNT_BY_ID
     global FUNCTION_NAME_BY_ID
     FUNCTION_PARAM_COUNT_BY_ID = collect_function_param_counts(ast)
@@ -2200,7 +2200,8 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
             continue
         fail(f"unsupported SourceUnit child node {node.get('nodeType')!r}")
     lines.append("def importedSourceUnit : SourceUnit :=")
-    lines.append("  { items := " + lean_list(source_items) + " }")
+    version_field = ", analyzedSolc028 := true" if analyzed_solc_028 else ""
+    lines.append("  { items := " + lean_list(source_items) + version_field + " }")
     lines.append("")
     lines.append("def importedContractAccepted : Bool :=")
     lines.append("  TypeCheck.Result.isOk (TypeCheck.TypecheckedInput.checkedSourceUnit importedSourceUnit)")

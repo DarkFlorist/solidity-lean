@@ -3176,7 +3176,9 @@ def ContractDecl.directPublicGetterSigs
     (fun item =>
       match item with
       | Solidity.ContractItem.stateVar stateVar =>
-          match StateVarDecl.publicGetterFunctionSig? types stateVar with
+          -- Resolve the storage type before computing the ABI getter's fields.
+          let ty := Ty.qualifyLocalUserTypes decl.name localTypeNames stateVar.ty
+          match StateVarDecl.publicGetterFunctionSig? types { stateVar with ty } with
           | some sig =>
               some
                 (FunctionSig.qualifyLocalUserTypes
@@ -5211,7 +5213,78 @@ def checkAbiDecodeTypesExpr (types : TypeContext) :
 def checkBuiltinIdentCall (env : CheckEnv) (name : Name)
     (argInfos : List ArgInfo) (checkedArgs : List CheckedExpr) :
     Except TypeError (Option Ty) :=
-  if name == "gasleft" then do
+  if name == "#yul.mappingKey" then do
+    requireNoNamedArgs name argInfos
+    let [key] := checkedArgs | throw (TypeError.arityMismatch name 1 checkedArgs.length)
+    match key.ty with
+    | .uint _ | .address _ => pure (some key.ty)
+    | _ => throw (TypeError.unsupported "static mapping scratch key type")
+  else if name == "#yul.scratchLoad" then do
+    requireNoNamedArgs name argInfos
+    let [off] := checkedArgs | throw (TypeError.arityMismatch name 1 checkedArgs.length)
+    let some offset := Expr.literalNat? off.source | throw (TypeError.unsupported "scratch offset")
+    require (offset <= 32) (TypeError.unsupported "scratch load range")
+    pure (some (.uint 256))
+  else if ["#yul.scratchStore", "#yul.scratchStore8", "#yul.scratchReturn"].contains name then do
+    requireNoNamedArgs name argInfos
+    let [off,value] := checkedArgs | throw (TypeError.arityMismatch name 2 checkedArgs.length)
+    let some offset := Expr.literalNat? off.source | throw (TypeError.unsupported "scratch offset")
+    require (offset <= (if name == "#yul.scratchStore8" then 63 else 32)) (TypeError.unsupported "scratch write range")
+    value.expectAssignableTo (if name == "#yul.scratchReturn" then .bytes else .uint 256)
+    pure (some (.tuple []))
+  else if name == "#yul.calldataWord" then do
+    requireNoNamedArgs name argInfos
+    let [base, ordinal] := checkedArgs | throw (TypeError.arityMismatch name 2 checkedArgs.length)
+    let err := TypeError.unsupported "raw calldata word requires a calldata struct and a bool, address or uint field"
+    require base.locationIsCalldata err
+    let .ident _ := base.source | throw err
+    let some index := Expr.literalNat? ordinal.source | throw err
+    let .user path := base.ty | throw err
+    let some decl := env.types.lookupStruct? path | throw err
+    let some field := decl.fields[index]? | throw err
+    match field.ty with
+    | .bool | .uint _ | .address _ => pure ()
+    | _ => throw err
+    pure (some (.uint 256))
+  else if name == "#yul.returnPrefixedCode" then do
+    require env.inConstructor (TypeError.unsupported "raw constructor return outside constructor")
+    requireNoNamedArgs name argInfos
+    match checkedArgs with
+    | [value] => value.expectAssignableTo Solidity.Ty.bytes
+    | _ => throw (TypeError.arityMismatch name 1 checkedArgs.length)
+    pure (some (Solidity.Ty.tuple []))
+  else if name == "#yul.log2" then do
+    requireNoNamedArgs name argInfos
+    requireCallMutabilityAllowed env Solidity.StateMutability.nonpayable
+    let [data,t0,t1] := checkedArgs | throw (TypeError.arityMismatch name 3 checkedArgs.length)
+    data.expectAssignableTo Solidity.Ty.bytes
+    t0.expectAssignableTo (Solidity.Ty.bytesN 32)
+    t1.expectAssignableTo (Solidity.Ty.uint 256)
+    pure (some (Solidity.Ty.tuple []))
+  else if name == "#yul.log4" then do
+    requireNoNamedArgs name argInfos
+    requireCallMutabilityAllowed env Solidity.StateMutability.nonpayable
+    match checkedArgs with
+    | [data, t0, t1, t2, t3] =>
+        data.expectAssignableTo Solidity.Ty.bytes
+        t0.expectAssignableTo (Solidity.Ty.bytesN 32)
+        t1.expectAssignableTo (Solidity.Ty.uint 256)
+        t2.expectAssignableTo (Solidity.Ty.uint 256)
+        t3.expectAssignableTo (Solidity.Ty.address false)
+    | _ => throw (TypeError.arityMismatch name 5 checkedArgs.length)
+    pure (some (Solidity.Ty.tuple []))
+  else if Source.isRawCreateName name then do
+    requireNoNamedArgs name argInfos
+    requireCallMutabilityAllowed env Solidity.StateMutability.nonpayable
+    match checkedArgs with
+    | [code] => code.expectAssignableTo Solidity.Ty.bytes
+    | [code, salt] =>
+        code.expectAssignableTo Solidity.Ty.bytes
+        salt.expectAssignableTo (Solidity.Ty.bytesN 32)
+        requireConstantinopleOrLater env "create2"
+    | _ => throw (TypeError.unsupported "inline create arguments")
+    pure (some (Solidity.Ty.address false))
+  else if name == "gasleft" then do
     requireNoNamedArgs "gasleft" argInfos
     requireCallMutabilityAllowed env Solidity.StateMutability.view
     require (checkedArgs.length == 0)
@@ -8768,6 +8841,16 @@ def checkExpr (env : CheckEnv) :
           ty := resultTy
           stateLValue := resultStateLValue
           dataLocation? := resultLocation }
+  | expr@(Solidity.Expr.assign (Solidity.Expr.ident localName) Solidity.AssignOp.assign
+        (Solidity.Expr.call (Solidity.Expr.ident "#yul.slot") [Solidity.Arg.positional slot])) => do
+      require (env.isLocalStorageRef localName) (TypeError.unsupported "slot destination must be a local storage reference")
+      match slot with
+      | Solidity.Expr.call (Solidity.Expr.ident "#yul.slotOf") [Solidity.Arg.positional (Solidity.Expr.ident other)] =>
+          require (env.isLocalStorageRef other) (TypeError.unsupported "slot source must be a local storage reference")
+      | _ =>
+          let value ← checkExpr env slot
+          value.expectAssignableTo (Solidity.Ty.bytesN 32)
+      pure {source := expr, ty := Solidity.Ty.tuple []}
   | expr@(Solidity.Expr.assign lhs _ rhs) => do
       match lhs with
       | Solidity.Expr.tuple lhsItems =>
@@ -11957,7 +12040,14 @@ def ContractDecl.inheritedAmbiguityMembers? (types : TypeContext)
         (fun specifier acc => do
           let tail ← acc
           let base ← ContractDecls.lookupPath? specifier.base contracts
-          let own := ContractDecl.ambiguityMembers types base
+          -- Resolve nominal parameter types in the declaring base's lexical scope
+          -- before comparing override keys across multiple inheritance levels.
+          let order ← Solidity.Executable.ContractDecl.dispatchOrder? contracts base
+          let scope : CheckEnv := {
+            types := types, currentContract := some (TypeContext.pathOfName base.name),
+            ancestorPaths := (order.drop 1).map (fun c => TypeContext.pathOfName c.name) }
+          let own := (ContractDecl.ambiguityMembers types base).map
+            (OverrideMember.qualifyVisibleLocalUserTypes scope)
           let inherited ←
             ContractDecl.inheritedAmbiguityMembers? types contracts fuel base
           let passedThrough :=
@@ -15583,13 +15673,13 @@ def parseSolidityVersionLiteral? (text : String) :
   | _ => none
 
 def SolidityVersionLiteral.matchesExactCurrent
-    (literal : SolidityVersionLiteral) : Bool :=
+    (literal : SolidityVersionLiteral) (compiler := solidityCompilerVersion) : Bool :=
   match literal.components with
-  | 1 => solidityCompilerVersion.major == literal.version.major
+  | 1 => compiler.major == literal.version.major
   | 2 =>
-      solidityCompilerVersion.major == literal.version.major &&
-        solidityCompilerVersion.minor == literal.version.minor
-  | _ => solidityCompilerVersion == literal.version
+      compiler.major == literal.version.major &&
+        compiler.minor == literal.version.minor
+  | _ => compiler == literal.version
 
 def SolidityVersionLiteral.caretUpperBound
     (literal : SolidityVersionLiteral) : SolidityVersion :=
@@ -15608,30 +15698,30 @@ def SolidityVersionLiteral.tildeUpperBound
   | 1 => { major := version.major + 1, minor := 0, patch := 0 }
   | _ => { major := version.major, minor := version.minor + 1, patch := 0 }
 
-def SolidityVersionConstraint.matchesCurrent :
+def SolidityVersionConstraint.matchesCompiler (compiler : SolidityVersion) :
     SolidityVersionConstraint -> Bool
   | SolidityVersionConstraint.any => true
   | SolidityVersionConstraint.never => false
   | SolidityVersionConstraint.exact literal =>
-      literal.matchesExactCurrent
+      literal.matchesExactCurrent compiler
   | SolidityVersionConstraint.ge literal =>
-      literal.version.le solidityCompilerVersion
+      literal.version.le compiler
   | SolidityVersionConstraint.gt literal =>
-      literal.version.lt solidityCompilerVersion
+      literal.version.lt compiler
   | SolidityVersionConstraint.le literal =>
-      solidityCompilerVersion.le literal.version
+      compiler.le literal.version
   | SolidityVersionConstraint.lt literal =>
-      solidityCompilerVersion.lt literal.version
+      compiler.lt literal.version
   | SolidityVersionConstraint.caret literal =>
-      literal.version.le solidityCompilerVersion &&
-        solidityCompilerVersion.lt literal.caretUpperBound
+      literal.version.le compiler &&
+        compiler.lt literal.caretUpperBound
   | SolidityVersionConstraint.tilde literal =>
-      literal.version.le solidityCompilerVersion &&
-        solidityCompilerVersion.lt literal.tildeUpperBound
+      literal.version.le compiler &&
+        compiler.lt literal.tildeUpperBound
   | SolidityVersionConstraint.range lower upper? =>
-      lower.le solidityCompilerVersion &&
+      lower.le compiler &&
         match upper? with
-        | some upper => solidityCompilerVersion.lt upper
+        | some upper => compiler.lt upper
         | none => true
 
 def parseSolidityConstraintWithOperator? (op version : String) :
@@ -15758,29 +15848,29 @@ def parseSolidityConstraintGroup? (text : String) :
       parseSolidityConstraints?
         ((splitPragmaWhitespace text).filter (fun token => token != ""))
 
-def SolidityVersionConstraints.allMatchCurrent :
+def SolidityVersionConstraints.allMatchCompiler (compiler : SolidityVersion) :
     List SolidityVersionConstraint -> Bool
   | [] => false
   | constraint :: rest =>
-      constraint.matchesCurrent &&
+      SolidityVersionConstraint.matchesCompiler compiler constraint &&
         match rest with
         | [] => true
-        | _ => SolidityVersionConstraints.allMatchCurrent rest
+        | _ => SolidityVersionConstraints.allMatchCompiler compiler rest
 
-def solidityPragmaMatchesCurrentCompiler (expr : String) : Bool :=
+def solidityPragmaMatchesCurrentCompiler (expr : String) (compiler := solidityCompilerVersion) : Bool :=
   let groups :=
     (expr.splitOn "||").map (fun group => (String.trimAscii group).toString)
   groups.any
     (fun group =>
       match parseSolidityConstraintGroup? group with
-      | some constraints => SolidityVersionConstraints.allMatchCurrent constraints
+      | some constraints => SolidityVersionConstraints.allMatchCompiler compiler constraints
       | none => false)
 
-def SourceItem.checkPragma :
+def SourceItem.checkPragma (compiler : SolidityVersion) :
     Solidity.SourceItem -> Except TypeError Unit
   | Solidity.SourceItem.pragma name value =>
       if name == "solidity" then
-        require (solidityPragmaMatchesCurrentCompiler value)
+        require (solidityPragmaMatchesCurrentCompiler value compiler)
           (TypeError.unsupported "source solidity pragma version")
       else if name == "abicoder" then
         let value := (String.trimAscii value).toString
@@ -15800,22 +15890,22 @@ def SourceItem.experimentalPragmaFeature? :
       some (String.trimAscii value).toString
   | _ => none
 
-def SourceItems.checkPragmasFrom (seenExperimental : List String) :
+def SourceItems.checkPragmasFrom (compiler : SolidityVersion) (seenExperimental : List String) :
     List Solidity.SourceItem -> Except TypeError Unit
   | [] => Except.ok ()
   | item :: rest => do
-      SourceItem.checkPragma item
+      SourceItem.checkPragma compiler item
       match SourceItem.experimentalPragmaFeature? item with
       | some feature =>
           require (!seenExperimental.contains feature)
             (TypeError.unsupported "duplicate experimental pragma")
-          SourceItems.checkPragmasFrom (feature :: seenExperimental) rest
+          SourceItems.checkPragmasFrom compiler (feature :: seenExperimental) rest
       | none =>
-          SourceItems.checkPragmasFrom seenExperimental rest
+          SourceItems.checkPragmasFrom compiler seenExperimental rest
 
-def SourceItems.checkPragmas :
-    List Solidity.SourceItem -> Except TypeError Unit
-  | items => SourceItems.checkPragmasFrom [] items
+def SourceItems.checkPragmas (items : List Solidity.SourceItem)
+    (compiler := solidityCompilerVersion) : Except TypeError Unit :=
+  SourceItems.checkPragmasFrom compiler [] items
 
 inductive AbiCoderSelection where
   | explicitV1 : AbiCoderSelection
@@ -15940,7 +16030,8 @@ def SourceUnit.checkWithEvmVersion (evmVersion : EvmVersion)
     Except TypeError CheckedSourceUnit := do
   require (!SourceItems.hasUnresolvedImport source.items)
     (TypeError.unsupported "source import resolution")
-  SourceItems.checkPragmas source.items
+  let compiler := if source.analyzedSolc028 then SolidityVersion.withPatchDefault 0 8 28 else solidityCompilerVersion
+  SourceItems.checkPragmas source.items compiler
   let abiCoderV1 ← SourceItems.abiCoderV1? source.items
   let contracts := source.items.filterMap SourceItem.contract?
   let freeFunctions := source.items.filterMap SourceItem.freeFunction?
@@ -16059,7 +16150,7 @@ def SourceUnit.checkWithEvmVersion (evmVersion : EvmVersion)
 
 def SourceUnit.check (source : Solidity.SourceUnit) :
     Except TypeError CheckedSourceUnit :=
-  SourceUnit.checkWithEvmVersion EvmVersion.default source
+  SourceUnit.checkWithEvmVersion (if source.analyzedSolc028 then .cancun else EvmVersion.default) source
 
 def sourceUnitAccepted? (source : Solidity.SourceUnit) : Bool :=
   Result.isOk (SourceUnit.check source)

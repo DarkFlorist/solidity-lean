@@ -37,13 +37,13 @@ contract MulDivProbe {
 """
 
 
-def compile_solc(compiler, sources, outputs):
+def compile_solc(compiler, sources, outputs, *, evm_version='osaka'):
     config = {
         'language': 'Solidity',
         'sources': {k: {'content': v} for k, v in sources.items()},
         'settings': {
             'viaIR': True,
-            'evmVersion': 'osaka',
+            'evmVersion': evm_version,
             'optimizer': {'enabled': True, 'runs': 0},
             'metadata': {'appendCBOR': False, 'bytecodeHash': 'none'},
             'outputSelection': outputs,

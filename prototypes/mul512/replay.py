@@ -112,8 +112,8 @@ def run_lean(function, pairs, tmp):
 
 
 @contextmanager
-def local_chain(binary):
-    process = subprocess.Popen([binary,'--host','127.0.0.1','--port','0','--hardfork','osaka'],
+def local_chain(binary, hardfork='osaka'):
+    process = subprocess.Popen([binary,'--host','127.0.0.1','--port','0','--hardfork',hardfork],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         for line in process.stdout:

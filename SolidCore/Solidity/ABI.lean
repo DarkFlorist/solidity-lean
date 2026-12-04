@@ -645,7 +645,10 @@ def decodeValueAtWithFuel? : Nat -> Bool -> Bytes -> Nat -> Ty -> Except RevertD
                   -- Covers static value members (dirty bool/address/bytesN) of
                   -- a calldata struct, not just dynamic members.
                   if lazy then
-                    Except.ok (Value.calldataDeferredInvalid ty)
+                    match ty, readWord? tupleData (wordBytes * index) with
+                    | .address, some raw
+                    | .bool, some raw => Except.ok (.abiLazy (.dirtyCalldataWord raw) (.word 0))
+                    | _, _ => Except.ok (Value.calldataDeferredInvalid ty)
                   else
                     Except.error e
             let step ← abiArgOpt (Ty.abiHeadWords? ty)
@@ -776,7 +779,7 @@ def Contract.findErrorDecl? (contract : Contract)
 def Contract.encodeRevertData? (contract : Contract)
     (revert : RevertData) : Option Bytes :=
   match revert with
-  | RevertData.empty => some []
+  | RevertData.exceptional _ | RevertData.empty => some []
   | RevertData.panic code =>
       match encodeValues? [Ty.uint256] [Value.word code] with
       | some payload => some (encodeSelector panicSelector ++ payload)
@@ -793,6 +796,7 @@ def Contract.encodeRevertData? (contract : Contract)
 
 structure AbiCallResult where
   success : Bool
+  exhaustsGas : Bool := false
   output : Bytes
   state : State
   deriving Repr
@@ -830,7 +834,7 @@ def AbiCallResult.clearTransient (result : AbiCallResult) : AbiCallResult :=
 def Contract.revertedCall? (contract : Contract) (state : State)
     (revert : RevertData) : Option AbiCallResult := do
   let output ← Contract.encodeRevertData? contract revert
-  some { success := false, output, state := state }
+  some { success := false, exhaustsGas := revert.exhaustsGas, output, state := state }
 
 def Contract.revertedEmptyCall? (contract : Contract)
     (state : State) : Option AbiCallResult :=
@@ -906,7 +910,7 @@ def Contract.callFallbackAtFromWithContext? (fuel : Nat)
             some { success := true, output, state := state' }
         | some (CallResult.reverted state' revert) => do
             let output ← Contract.encodeRevertData? contract revert
-            some { success := false, output, state := state' }
+            some { success := false, exhaustsGas := revert.exhaustsGas, output, state := state' }
         | none => none
       else
         Contract.rejectedValueCall? contract state
@@ -944,7 +948,7 @@ def Contract.callReceiveOrFallbackAtFromWithContext? (fuel : Nat)
               some { success := true, output, state := state' }
           | some (CallResult.reverted state' revert) => do
               let output ← Contract.encodeRevertData? contract revert
-              some { success := false, output, state := state' }
+              some { success := false, exhaustsGas := revert.exhaustsGas, output, state := state' }
           | none => none
         else
           Contract.rejectedValueCall? contract state
@@ -993,7 +997,7 @@ def Contract.callCalldataAtFromWithContext? (fuel : Nat)
                     some { success := true, output, state := state' }
                 | some (CallResult.reverted state' revert) => do
                     let output ← Contract.encodeRevertData? contract revert
-                    some { success := false, output, state := state' }
+                    some { success := false, exhaustsGas := revert.exhaustsGas, output, state := state' }
                 | none => none
               else
                 Contract.rejectedValueCall? contract state
@@ -1209,7 +1213,7 @@ def Contract.encodeCalldataResult? (contract : Contract) (function : FunctionDef
       some { success := true, output, state := state' }
   | CallResult.reverted state' revert => do
       let output ← Contract.encodeRevertData? contract revert
-      some { success := false, output, state := state' }
+      some { success := false, exhaustsGas := revert.exhaustsGas, output, state := state' }
 
 def Contract.encodeFallbackResult? (contract : Contract) (function : FunctionDef) :
     CallResult → Option AbiCallResult
@@ -1218,7 +1222,7 @@ def Contract.encodeFallbackResult? (contract : Contract) (function : FunctionDef
       some { success := true, output, state := state' }
   | CallResult.reverted state' revert => do
       let output ← Contract.encodeRevertData? contract revert
-      some { success := false, output, state := state' }
+      some { success := false, exhaustsGas := revert.exhaustsGas, output, state := state' }
 
 def Contract.callFallbackAtFromWithContext (fuel : Nat)
     (contract : Contract) (base : Context) (state : State)

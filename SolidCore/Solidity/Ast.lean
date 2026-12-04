@@ -455,6 +455,7 @@ inductive SourceItem where
 
 structure SourceUnit where
   items : List SourceItem := []
+  analyzedSolc028 : Bool := false
   deriving Repr
 
 inductive Behavior where
