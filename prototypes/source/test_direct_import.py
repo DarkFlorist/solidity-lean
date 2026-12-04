@@ -252,6 +252,7 @@ class DirectImportTests(unittest.TestCase):
         lean = importer.render_module(ast, "Reference.sol", "ReferenceFixture", "DirectImport", True)
         self.assertIn('externals := ["target", "data", "success", "output"]', lean)
         self.assertIn('(.staticcall .gas (.read (.external 0))', lean)
+        self.assertIn('(.mload (.read (.external 1)))', lean)
 
     def test_imports_call_failure_branch_and_returndata(self):
         source = """
@@ -280,4 +281,27 @@ class DirectImportTests(unittest.TestCase):
         self.assertIn('.ifThen (.isZero (.read (.local "success")))', lean)
         self.assertIn('.declare "size" .returndatasize', lean)
         self.assertIn('.returndataCopy (.read (.local "ptr"))', lean)
-        self.assertIn('(.mload (.read (.external 1)))', lean)
+
+    def test_imports_constructor_byte_operations(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract Chunk {
+                constructor(bytes memory data) {
+                    assembly ("memory-safe") {
+                        let length := mload(data)
+                        mstore8(add(data, 31), 0)
+                        mcopy(add(data, 32), add(data, 32), length)
+                        return(add(data, 31), add(length, 1))
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Chunk.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Chunk.sol", "Chunk")
+        lean = importer.render_module(ast, "Chunk.sol", "Chunk", "DirectImport", True)
+        self.assertIn('.mstore8 (.binary .add', lean)
+        self.assertIn('.mcopy (.binary .add', lean)
+        self.assertIn('.returnBytes (.binary .add', lean)

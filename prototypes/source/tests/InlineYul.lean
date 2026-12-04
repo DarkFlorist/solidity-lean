@@ -103,7 +103,17 @@ private def typedBuffer : Memory :=
   | _ => false
 
 #guard match typedBuffer.writeWord 0xa0 17 with
-  | .error (.memoryBounds 0xa0 32) => true
+  | .ok memory =>
+      match memory.readWord 0xa0 with
+      | .ok 17 => true
+      | _ => false
+  | _ => false
+
+#guard match run
+    [.mcopy (.literal 0xa1) (.literal 0xa0) (.literal 2),
+     .mstore8 (.literal 0xa0) (.literal 0x104),
+     .returnBytes (.literal 0xa0) (.literal 3)] #[] typedBuffer with
+  | .ok (.returned [4, 0x12, 0x34]) => true
   | _ => false
 
 private def bubbleFailure : Block :=

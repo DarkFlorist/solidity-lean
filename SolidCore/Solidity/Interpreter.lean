@@ -1279,6 +1279,8 @@ structure Runtime where
       trailing bytes are zero. Internal calls share this frame. -/
   scratch : List Byte := []
   yulTemporaryMemory : List (Nat × Byte) := []
+  /-- Bytes beyond a typed array’s logical length after an inline Yul write. -/
+  yulBytesTails : List (Nat × List Byte) := []
   returndata : List Byte := []
   deriving Repr
 
@@ -1443,11 +1445,16 @@ end
 def Runtime.storeMemory? (runtime : Runtime) (id : Nat)
     (value : Value) : Option Runtime :=
   match runtime.loadMemory? id with
-  | some _ =>
+  | some oldValue =>
       let (runtime', storedValue) := runtime.memoryStoredValue value
+      let keepTail := match oldValue, storedValue with
+        | .bytes before, .bytes after => before.length == after.length
+        | _, _ => false
       some
         { runtime' with
-          memory := MemoryMap.insertLoop runtime'.memory id storedValue }
+          memory := MemoryMap.insertLoop runtime'.memory id storedValue
+          yulBytesTails := if keepTail then runtime'.yulBytesTails
+            else runtime'.yulBytesTails.filter (·.1 != id) }
   | none => none
 
 def Runtime.memoryStoreValue (runtime : Runtime) (value : Value) :
@@ -9952,7 +9959,7 @@ private def inlineYulHost (context : Context) : InlineYul.Host (StateT Runtime S
         updated.recordExternalInteraction (.lowLevelCall call)) }
 
 private def inlineYulBinding (runtime : Runtime) (name : String) :
-    Except RevertData (Word × Option (Nat × List Byte)) := do
+    Except RevertData (Word × Option (Nat × Nat × List Byte)) := do
   let value ← match runtime.lookupLocal? name with
     | some value => value.forceAbiLazy
     | none => .error .typeMismatch
@@ -9960,11 +9967,26 @@ private def inlineYulBinding (runtime : Runtime) (name : String) :
   | .memoryRef id =>
       match runtime.memoryAddresses.lookup id, runtime.loadMemory? id with
       | some address, some (.bytes bytes) =>
-          let encoded := wordToBytesBE wordBytes bytes.length ++
-            bytesPrefixRightPadded (memoryRoundUpWord bytes.length) bytes
-          pure (address, some (address, encoded))
+          let tail := (runtime.yulBytesTails.lookup id).getD
+            (List.replicate (memoryRoundUpWord bytes.length - bytes.length) 0)
+          let encoded := wordToBytesBE wordBytes bytes.length ++ bytes ++ tail
+          pure (address, some (id, address, encoded))
       | _, _ => .error .typeMismatch
   | value => pure (← value.expectWord, none)
+
+private def persistYulBytes (memory : InlineYul.Memory) (runtime : Runtime)
+    (binding : Nat × Nat × List Byte) : Option Runtime := do
+  let (id, address, before) := binding
+  let encoded ← memory.allocated.lookup address
+  if encoded == before then
+    pure runtime
+  else
+    let size := bytesToWordBE (encoded.take wordBytes)
+    let payload := encoded.drop wordBytes
+    if size > payload.length then none
+    else some { runtime with
+      memory := MemoryMap.insertLoop runtime.memory id (.bytes (payload.take size))
+      yulBytesTails := (id, payload.drop size) :: runtime.yulBytesTails.filter (·.1 != id) }
 
 private def evalInlineYul (context : Context) (runtime : Runtime)
     (assembly : InlineYul.Block) : SolI Result := do
@@ -9976,23 +9998,29 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
   match inputs with
   | .error error => pure (.reverted runtime error)
   | .ok inputs =>
+      let allocations := inputs.filterMap Prod.snd
       let memory : InlineYul.Memory :=
         { scratch := runtime.scratch
           freePointer := runtime.nextMemoryByte
           temporary := runtime.yulTemporaryMemory
-          allocated := inputs.filterMap Prod.snd }
+          allocated := allocations.map Prod.snd }
       let (outcome, updated) ← (InlineYul.runWith (inlineYulHost context)
         assembly.body (inputs.map Prod.fst).toArray memory runtime.returndata).run runtime
       match outcome with
       | .error .returndataBounds => pure (.reverted updated (.exceptional .returndataOutOfBounds))
       | .error _ => pure (.reverted updated .typeMismatch)
       | .ok (.reverted bytes) => pure (.reverted updated (RevertData.fromRawBytes bytes))
+      | .ok (.returned bytes) =>
+          if context.construction then pure (.constructorReturned updated bytes)
+          else pure (.reverted updated .typeMismatch)
       | .ok (.normal outputs memory) =>
           let writes := (assembly.externals.zip outputs.toList).zipIdx.filter
             (fun (_, index) => assembly.writesExternal index)
-          let result := writes.foldlM (fun current ((name, word), _) =>
-            current.assignLocalRaw? name (.word word))
-            { updated with scratch := memory.scratch, yulTemporaryMemory := memory.temporary }
+          let result : Option Runtime := do
+            let updated ← allocations.foldlM (persistYulBytes memory)
+              { updated with scratch := memory.scratch, yulTemporaryMemory := memory.temporary }
+            writes.foldlM (fun current ((name, word), _) =>
+              current.assignLocalRaw? name (.word word)) updated
           match result with
           | some finalRuntime => pure (.normal finalRuntime)
           | none => pure (.reverted updated .typeMismatch)

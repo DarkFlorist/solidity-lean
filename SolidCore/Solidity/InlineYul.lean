@@ -49,6 +49,9 @@ inductive Stmt where
   | declare (name : String) (value : Expr)
   | assign (target : Ref) (value : Expr)
   | mstore (offset value : Expr)
+  | mstore8 (offset value : Expr)
+  | mcopy (target offset size : Expr)
+  | returnBytes (offset size : Expr)
   | revert (offset size : Expr)
   | returndataCopy (target offset size : Expr)
   | ifThen (condition : Expr) (body : List Stmt)
@@ -77,7 +80,7 @@ structure Memory where
   scratch : List Nat := []
   freePointer : Word := 0x80
   temporary : List (Nat × Nat) := []
-  /-- Read-only Solidity allocations exposed by external bytes bindings. -/
+  /-- Encoded Solidity allocations exposed by external bytes bindings. -/
   allocated : List (Nat × List Nat) := []
   deriving Repr
 
@@ -107,8 +110,13 @@ def Memory.readBytes (memory : Memory) (offset size : Nat) : Except Error (List 
 def Memory.readWord (memory : Memory) (offset : Nat) : Except Error Word :=
   Precompile.bytesToWordBE <$> memory.readBytes offset 32
 
+private def inAllocation (offset size : Nat) (region : Nat × List Nat) : Bool :=
+  region.1 ≤ offset && offset + size ≤ region.1 + region.2.length
+
 private def Memory.writable (memory : Memory) (offset size : Nat) : Bool :=
-  size == 0 || offset + size ≤ scratchSize || max 0x80 memory.freePointer ≤ offset
+  size == 0 || offset + size ≤ scratchSize ||
+    max 0x80 memory.freePointer ≤ offset ||
+    memory.allocated.any (inAllocation offset size)
 
 def Memory.writeBytes (memory : Memory) (offset : Nat) (bytes : List Nat) : Except Error Memory :=
   let finish := offset + bytes.length
@@ -117,11 +125,18 @@ def Memory.writeBytes (memory : Memory) (offset : Nat) (bytes : List Nat) : Exce
   else if finish ≤ scratchSize then
     pure { memory with scratch := paddedPrefix offset memory.scratch ++
       bytes ++ memory.scratch.drop finish }
-  else
+  else if max 0x80 memory.freePointer ≤ offset then
     let written := bytes.zipIdx.map fun (byte, i) => (offset + i, byte)
     let previous := memory.temporary.filter fun (address, _) =>
       address < offset || finish ≤ address
     pure { memory with temporary := written ++ previous }
+  else
+    let allocated := memory.allocated.map fun region =>
+      if (inAllocation offset bytes.length region) then
+        let start := offset - region.1
+        (region.1, region.2.take start ++ bytes ++ region.2.drop (start + bytes.length))
+      else region
+    pure { memory with allocated }
 
 def Memory.writeWord (memory : Memory) (offset : Nat) (word : Word) : Except Error Memory :=
   memory.writeBytes offset (Precompile.wordBytesBE word)
@@ -300,11 +315,11 @@ private def checkStmts (externals : Nat) :
           value.check externals locals
           target.check externals locals
           checkStmts externals fuel locals rest
-      | .mstore offset value | .revert offset value =>
+      | .mstore offset value | .mstore8 offset value | .returnBytes offset value | .revert offset value =>
           offset.check externals locals
           value.check externals locals
           checkStmts externals fuel locals rest
-      | .returndataCopy target offset size =>
+      | .returndataCopy target offset size | .mcopy target offset size =>
           target.check externals locals
           offset.check externals locals
           size.check externals locals
@@ -352,21 +367,32 @@ def Block.hostEffect (assembly : Block) : Nat :=
   (allStmts (stmtCount assembly.body) assembly.body).foldl (fun effect stmt =>
     max effect (match stmt with
       | .declare _ value | .assign _ value | .ifThen value _ => value.hostEffect
-      | .mstore offset value | .revert offset value => max offset.hostEffect value.hostEffect
-      | .returndataCopy target offset size => max target.hostEffect (max offset.hostEffect size.hostEffect))) 0
+      | .mstore offset value | .mstore8 offset value | .returnBytes offset value | .revert offset value =>
+          max offset.hostEffect value.hostEffect
+      | .returndataCopy target offset size | .mcopy target offset size => max target.hostEffect (max offset.hostEffect size.hostEffect))) 0
+
+def Block.returnsBytes (assembly : Block) : Bool :=
+  (allStmts (stmtCount assembly.body) assembly.body).any fun
+    | .returnBytes .. => true
+    | _ => false
 
 def Block.alwaysReverts (assembly : Block) : Bool :=
-  assembly.body.any fun
+  !assembly.returnsBytes && assembly.body.any fun
     | .revert .. => true
     | _ => false
 
 inductive Result where
   | normal (externals : Array Word) (memory : Memory)
   | reverted (bytes : List Nat)
+  | returned (bytes : List Nat)
   deriving Repr
 
+private inductive Halt where
+  | revert (bytes : List Nat)
+  | returnBytes (bytes : List Nat)
+
 private def evalStmts [Monad m] (host : Host m) :
-    Nat → List Stmt → EvalM m (Option (List Nat))
+    Nat → List Stmt → EvalM m (Option Halt)
   | _, [] => pure none
   | 0, _ => throw .exhaustedTraversal
   | fuel + 1, stmt :: rest => do
@@ -385,10 +411,28 @@ private def evalStmts [Monad m] (host : Host m) :
           let frame ← get
           let memory ← fromExcept (frame.memory.writeWord offset word)
           set { frame with memory }
+      | .mstore8 offset value =>
+          let byte ← value.eval host
+          let offset ← offset.eval host
+          let frame ← get
+          let memory ← fromExcept (frame.memory.writeBytes offset [byte % 256])
+          set { frame with memory }
+      | .mcopy target offset size =>
+          let size ← size.eval host
+          let offset ← offset.eval host
+          let target ← target.eval host
+          let frame ← get
+          let bytes ← fromExcept (frame.memory.bufferSlice offset size)
+          let memory ← fromExcept (frame.memory.writeBytes target bytes)
+          set { frame with memory }
       | .revert offset size =>
           let size ← size.eval host
           let offset ← offset.eval host
-          return some (← fromExcept ((← get).memory.bufferSlice offset size))
+          return some (.revert (← fromExcept ((← get).memory.bufferSlice offset size)))
+      | .returnBytes offset size =>
+          let size ← size.eval host
+          let offset ← offset.eval host
+          return some (.returnBytes (← fromExcept ((← get).memory.bufferSlice offset size)))
       | .returndataCopy target offset size =>
           let size ← size.eval host
           let offset ← offset.eval host
@@ -412,7 +456,8 @@ def runWith [Monad m] (host : Host m) (stmts : List Stmt) (externals : Array Wor
   let result ← ((evalStmts host (stmtCount stmts) stmts).run { externals, memory, returndata }).run
   pure (result.map fun (reverted, frame) =>
     match reverted with
-    | some bytes => .reverted bytes
+    | some (.revert bytes) => .reverted bytes
+    | some (.returnBytes bytes) => .returned bytes
     | none => .normal frame.externals frame.memory)
 
 /-- Run a block without an external execution environment. -/

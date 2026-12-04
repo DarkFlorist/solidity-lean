@@ -1706,16 +1706,18 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
                     reject("expected a statement-level builtin call")
                 builtin = call["functionName"]["name"]
                 arguments = call["arguments"]
-                if (builtin, len(arguments)) == ("returndatacopy", 3):
-                    body.append(".returndataCopy " + " ".join(map(expr, arguments)))
+                if builtin in {"returndatacopy", "mcopy"} and len(arguments) == 3:
+                    constructor = "returndataCopy" if builtin == "returndatacopy" else builtin
+                    body.append(f".{constructor} " + " ".join(map(expr, arguments)))
                     continue
-                if builtin not in {"mstore", "revert"} or len(arguments) != 2:
+                if builtin not in {"mstore", "mstore8", "revert", "return"} or len(arguments) != 2:
                     reject(f"unsupported statement builtin {builtin!r}")
                 offset, operand = arguments
                 if builtin == "mstore" and offset["nodeType"] == "YulLiteral":
                     if 32 < word_literal(offset) < 128:
                         reject("mstore overlaps the reserved memory words")
-                body.append(f".{builtin} {expr(offset)} {expr(operand)}")
+                constructor = "returnBytes" if builtin == "return" else builtin
+                body.append(f".{constructor} {expr(offset)} {expr(operand)}")
             else:
                 reject(f"unsupported statement {kind}")
         locals_.intersection_update(outer_locals)

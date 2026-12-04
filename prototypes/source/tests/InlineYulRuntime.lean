@@ -159,3 +159,48 @@ private def checksYulCallBubble : Bool :=
   | _ => false
 
 #guard checksYulCallBubble
+
+private def checksBytesWriteback : Bool :=
+  let context := Context.empty
+  let (runtime, data) := (Runtime.ofState State.empty).allocMemory (.bytes [1, 2, 3])
+  let runtime := runtime.declareLocal "data" data
+  let runtime := runtime.declareLocal "alias" data
+  let runtime := runtime.declareLocal "word" (.word 0)
+  let assembly : InlineYul.Block :=
+    { externals := ["data", "alias"]
+      body :=
+        [.mcopy (.binary .add (.read (.external 0)) (.literal 33))
+                (.binary .add (.read (.external 1)) (.literal 32)) (.literal 2),
+         .mstore8 (.binary .add (.read (.external 1)) (.literal 32)) (.literal 0x104),
+         .mstore (.read (.external 0)) (.literal 2)] }
+  let readback : InlineYul.Block :=
+    { externals := ["alias", "word"]
+      body :=
+        [.assign (.external 1) (.mload (.binary .add (.read (.external 0)) (.literal 32)))] }
+  match SolI.runFromContext 1 context
+      (Stmt.eval 4 [] context runtime (.block [.inlineYul assembly, .inlineYul readback])) with
+  | .ok (.normal updated) =>
+      match updated.derefMemoryValue data, updated.lookupLocal? "word" with
+      | .ok (.bytes [4, 1]), some (.word word) =>
+          word == bytesToWordBE ([4, 1, 2] ++ List.replicate 29 0)
+      | _, _ => false
+  | _ => false
+
+#guard checksBytesWriteback
+
+private def checksConstructorReturn : Bool :=
+  let context := { Context.empty with construction := true }
+  let (runtime, data) := (Runtime.ofState State.empty).allocMemory (.bytes [0xab, 0xcd, 0xef])
+  let runtime := runtime.declareLocal "data" data
+  let assembly : InlineYul.Block :=
+    { externals := ["data"]
+      body :=
+        [.declare "length" (.mload (.read (.external 0))),
+         .mstore8 (.binary .add (.read (.external 0)) (.literal 31)) (.literal 0),
+         .returnBytes (.binary .add (.read (.external 0)) (.literal 31))
+            (.binary .add (.read (.local "length")) (.literal 1))] }
+  match SolI.runFromContext 1 context (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
+  | .ok (.constructorReturned _ [0, 0xab, 0xcd, 0xef]) => true
+  | _ => false
+
+#guard checksConstructorReturn
