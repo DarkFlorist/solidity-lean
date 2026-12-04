@@ -143,6 +143,10 @@ def run(repo, compiler, anvil, forge):
             ('prefix(uint256,uint48)', [2, 9], [130, 87]),
             ('total(uint256)', [2], [130]),
             ('total(uint256)', [1], [100]),
+            # INV-42: key zero is a sentinel, even for nonzero deltas.
+            ('add(uint256,uint48,uint256,uint256)', [2, 0, 12, 34], []),
+            ('get(uint256,uint48)', [3, 0], [0, 0]),
+            ('prefix(uint256,uint48)', [3, 9], [130, 87]),
         ],
     )
     run_harness(
