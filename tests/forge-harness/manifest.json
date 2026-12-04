@@ -671,6 +671,11 @@
       "expect": "Except.ok true"
      },
      {
+      "label": "importedNestedLibraryCallsInFreeFunction",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.FreeFnNestedArg.importedSourceUnit \"FreeFnNestedArgHarnessTarget\" \"runLibrary\" SolidCore.Solidity.Source.State.empty [SolidCore.Solidity.Source.Value.word 5] 8",
+      "expect": "Except.ok true"
+     },
+     {
       "label": "importedFreeNestedInMemberArg",
       "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.FreeFnNestedArg.importedSourceUnit \"FreeFnNestedArgHarnessTarget\" \"runMember\" SolidCore.Solidity.Source.State.empty [SolidCore.Solidity.Source.Value.word 5] 110",
       "expect": "Except.ok true"
