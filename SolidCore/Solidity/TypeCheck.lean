@@ -11310,8 +11310,9 @@ def checkStmt (env : CheckEnv) :
         ((Parameters.namedTypes returns).map Prod.fst)
       let checked ← checkTryTarget env expr
       -- #107: returns-clause types must EXACTLY EQUAL the callee return types
-      -- (solc error 6509), not merely be implicitly convertible.
-      checked.expectExactlyEqualToTys (Parameters.tys returns)
+      -- (solc error 6509). An omitted clause discards the return values.
+      unless returns.isEmpty do
+        checked.expectExactlyEqualToTys (Parameters.tys returns)
       let successEnv :=
         (env.extendVarsWithStorageRefs
         (Parameters.namedTypeStorageRefs env.types returns)).extendDataLocations

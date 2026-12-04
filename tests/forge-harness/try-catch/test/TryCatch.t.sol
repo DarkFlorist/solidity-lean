@@ -9,6 +9,7 @@ contract TryCatchForgeTest {
         TryCatchHarnessCaller caller = new TryCatchHarnessCaller();
 
         require(caller.read(target, 4) == 5, "success");
+        require(caller.discardResult(target) == 9, "discard result");
         require(caller.catchError(target) == 3, "error");
         require(caller.catchPanic(target) == 0x12, "panic");
         require(caller.catchRaw(target) == 36, "raw");
