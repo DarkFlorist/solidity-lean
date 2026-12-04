@@ -352,6 +352,14 @@ inductive RevertData where
   | raw : List Byte -> RevertData
   deriving Repr
 
+/-- A source-import intrinsic for the exact scratch-memory encoding of
+    Panic(uint256) and byte-exact memory rethrows. Solidity identifiers exclude these markers. -/
+def RevertData.fromCustom (name : String) (values : List Value) : RevertData :=
+  match name, values with
+  | "#yul.panic", [.word code] => .panic code
+  | "#yul.rethrow", [.bytes bytes] => if bytes.isEmpty then .empty else .raw bytes
+  | _, _ => .custom name values
+
 def RevertData.overflow : RevertData :=
   RevertData.panic 0x11
 
@@ -10462,7 +10470,7 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
                         | Except.ok args =>
                             pure
                               (Result.reverted runtime''
-                                (RevertData.custom name args))
+                                (RevertData.fromCustom name args))
                         | Except.error err =>
                             pure (Result.reverted runtime'' err)
                   | Except.error err => pure (Result.reverted runtime'' err)
@@ -10896,13 +10904,13 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
                       | some values =>
                           pure
                             (Result.reverted runtime'
-                              (RevertData.custom name values))
+                              (RevertData.fromCustom name values))
                       | none =>
                           pure (Result.reverted runtime' RevertData.typeMismatch)
                   | none =>
                       pure
                         (Result.reverted runtime'
-                          (RevertData.custom name values))
+                          (RevertData.fromCustom name values))
               | Except.error err => pure (Result.reverted runtime' err)
           | Except.error err => pure (Result.reverted runtime err)
       | Stmt.emitEvent name exprs => do
