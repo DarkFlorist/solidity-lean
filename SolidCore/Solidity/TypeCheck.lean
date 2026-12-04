@@ -11358,8 +11358,6 @@ def checkStmt (env : CheckEnv) :
           (TypeError.unsupported ("unsupported inline Yul local binding: " ++ name))
       require (assembly.externals.eraseDups.length == assembly.externals.length)
         (TypeError.unsupported "duplicate inline Yul binding")
-      if assembly.returnsBytes then
-        require env.inConstructor (TypeError.unsupported "raw inline Yul return is supported in constructors")
       if assembly.hostEffect == 2 then
         requireCallMutabilityAllowed env .nonpayable
       else if assembly.hostEffect == 1 then

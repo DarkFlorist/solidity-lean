@@ -1,4 +1,4 @@
-import SolidCore.Solidity.Interpreter
+import SolidCore.Solidity.ABI
 
 open SolidCore.Solidity
 open Source
@@ -287,3 +287,52 @@ private def checksNativeDelegatecall : Bool :=
   | _ => false
 
 #guard checksNativeDelegatecall
+
+private def checksRawAbiReturn (fallback : Bool) : Bool :=
+  let calldata := [0x12, 0x34, 0x56, 0x78]
+  let response := [0xab, 0xcd, 0xef]
+  let responder := responderOfResults
+    [{ kind := .delegatecall, target := 0xbeef, calldata, success := true,
+       output := response }] []
+  let ptr := InlineYul.Expr.read (.local "ptr")
+  let assembly : InlineYul.Block :=
+    { externals := []
+      body :=
+        [.declare "ptr" (.mload (.literal 0x40)),
+         .calldataCopy ptr (.literal 0) .calldatasize,
+         .declare "success" (.delegatecall .gas (.literal 0xbeef) ptr .calldatasize
+           (.literal 0) (.literal 0)),
+         .returndataCopy ptr (.literal 0) .returndatasize,
+         .ifThen (.isZero (.read (.local "success"))) [.revert ptr .returndatasize],
+         .returnBytes ptr .returndatasize] }
+  let fn : FunctionDef :=
+    { name := if fallback then "__fallback" else "forward"
+      selector? := if fallback then none else some 0x12345678
+      params := []
+      returns := if fallback then [] else [{ name := "result", ty := .uint256 }]
+      body := .block [.inlineYul assembly, .revertError none] }
+  let contract : Contract := { functions := [fn] }
+  match ABI.Contract.callCalldataAtFromWithContext 8 contract contract.context State.empty 0x42 0x99 0 calldata with
+  | some tree =>
+      match SolI.runWith responder tree with
+      | .ok result => result.success && result.output == response
+      | _ => false
+  | none => false
+
+#guard checksRawAbiReturn true
+#guard checksRawAbiReturn false
+
+#guard
+  let ret : FunctionDef :=
+    { name := "__fallback", selector? := none, params := [], returns := []
+      body := .inlineYul { externals := [], body :=
+          [.mstore8 (.literal 0) (.literal 0x7f), .returnBytes (.literal 0) (.literal 1)] } }
+  let contract : Contract := { functions := [ret] }
+  match ABI.Contract.callCalldataAtFromWithContext? 8 contract contract.context State.empty 0 0 0 [] with
+  | some result =>
+      let next : Contract := { functions := [{ ret with body := .skip }] }
+      match ABI.Contract.callCalldataAtFromWithContext? 8 next next.context result.state 0 0 0 [] with
+      | some ordinary => result.success && result.output == [0x7f] &&
+          ordinary.success && ordinary.output.isEmpty && ordinary.state.rawReturnData?.isNone
+      | none => false
+  | none => false

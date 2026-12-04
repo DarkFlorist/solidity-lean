@@ -906,7 +906,8 @@ def Contract.callFallbackAtFromWithContext? (fuel : Nat)
       if function.acceptsValue value then
         match FunctionDef.call? fuel contract.table context function state args with
         | some (CallResult.returned state' values) => do
-            let output ← FunctionDef.encodeFallbackOutput? function values
+            let output ← state'.rawReturnData?.orElse fun () =>
+              FunctionDef.encodeFallbackOutput? function values
             some { success := true, output, state := state' }
         | some (CallResult.reverted state' revert) => do
             let output ← Contract.encodeRevertData? contract revert
@@ -943,8 +944,8 @@ def Contract.callReceiveOrFallbackAtFromWithContext? (fuel : Nat)
         if function.acceptsValue value then
           match FunctionDef.call? fuel contract.table context function state [] with
           | some (CallResult.returned state' values) => do
-              let output ← encodeValues?
-                (function.returns.map BindingDecl.ty) values
+              let output ← state'.rawReturnData?.orElse fun () =>
+                encodeValues? (function.returns.map BindingDecl.ty) values
               some { success := true, output, state := state' }
           | some (CallResult.reverted state' revert) => do
               let output ← Contract.encodeRevertData? contract revert
@@ -992,8 +993,8 @@ def Contract.callCalldataAtFromWithContext? (fuel : Nat)
               if function.acceptsValue value then
                 match function.call? fuel contract.table context state args with
                 | some (CallResult.returned state' values) => do
-                    let output ← encodeValues?
-                      (function.returns.map BindingDecl.ty) values
+                    let output ← state'.rawReturnData?.orElse fun () =>
+                      encodeValues? (function.returns.map BindingDecl.ty) values
                     some { success := true, output, state := state' }
                 | some (CallResult.reverted state' revert) => do
                     let output ← Contract.encodeRevertData? contract revert
@@ -1209,7 +1210,8 @@ def liftAbiEncode : Option AbiCallResult → SolI AbiCallResult
 def Contract.encodeCalldataResult? (contract : Contract) (function : FunctionDef) :
     CallResult → Option AbiCallResult
   | CallResult.returned state' values => do
-      let output ← encodeValues? (function.returns.map BindingDecl.ty) values
+      let output ← state'.rawReturnData?.orElse fun () =>
+        encodeValues? (function.returns.map BindingDecl.ty) values
       some { success := true, output, state := state' }
   | CallResult.reverted state' revert => do
       let output ← Contract.encodeRevertData? contract revert
@@ -1218,7 +1220,8 @@ def Contract.encodeCalldataResult? (contract : Contract) (function : FunctionDef
 def Contract.encodeFallbackResult? (contract : Contract) (function : FunctionDef) :
     CallResult → Option AbiCallResult
   | CallResult.returned state' values => do
-      let output ← FunctionDef.encodeFallbackOutput? function values
+      let output ← state'.rawReturnData?.orElse fun () =>
+        FunctionDef.encodeFallbackOutput? function values
       some { success := true, output, state := state' }
   | CallResult.reverted state' revert => do
       let output ← Contract.encodeRevertData? contract revert

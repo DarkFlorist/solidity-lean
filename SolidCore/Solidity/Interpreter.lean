@@ -1104,6 +1104,8 @@ structure State where
   storage : StorageMap
   -- Explicit deployment bytes returned by source-level constructor assembly.
   constructorOutput? : Option (List Byte) := none
+  /-- Raw output of the last successful source-level message call, when it used Yul return. -/
+  rawReturnData? : Option (List Byte) := none
   transient : StorageMap := {}
   immutables : ImmutableMap := {}
   selfdestructs : List (Word × Word) := []
@@ -9470,6 +9472,7 @@ inductive Result where
   | normal : Runtime -> Result
   | returned : Runtime -> List Value -> Result
   | constructorReturned : Runtime -> List Byte -> Result
+  | rawReturned : Runtime -> List Byte -> Result
   | selfdestructed : Runtime -> Result
   | reverted : Runtime -> RevertData -> Result
   | broke : Runtime -> Result
@@ -9507,6 +9510,7 @@ def Result.mapRuntime (f : Runtime -> Runtime) : Result -> Result
   | Result.normal runtime => Result.normal (f runtime)
   | Result.returned runtime values => Result.returned (f runtime) values
   | Result.constructorReturned r bytes => Result.constructorReturned (f r) bytes
+  | Result.rawReturned r bytes => Result.rawReturned (f r) bytes
   | Result.selfdestructed runtime => Result.selfdestructed (f runtime)
   | Result.reverted runtime data => Result.reverted (f runtime) data
   | Result.broke runtime => Result.broke (f runtime)
@@ -9516,6 +9520,7 @@ def Result.runtime : Result -> Runtime
   | Result.normal runtime => runtime
   | Result.returned runtime _ => runtime
   | Result.constructorReturned r _ => r
+  | Result.rawReturned r _ => r
   | Result.selfdestructed runtime => runtime
   | Result.reverted runtime _ => runtime
   | Result.broke runtime => runtime
@@ -9925,6 +9930,7 @@ def internalCallFinish (fn : InternalFunction) (targets : List String)
           internalCallAssign { r with locals := savedLocals } targets values
       | Except.error err => pure (Result.reverted r err)
   | Result.constructorReturned r bytes => pure (.constructorReturned r bytes)
+  | Result.rawReturned r bytes => pure (.rawReturned r bytes)
   | Result.selfdestructed r =>
       -- Halts the whole external frame; propagate until the entry
       -- `callBodyResult` maps it to `returned []`.
@@ -10026,7 +10032,7 @@ private def evalInlineYul (context : Context) (runtime : Runtime)
       | .ok (.reverted bytes) => pure (.reverted updated (RevertData.fromRawBytes bytes))
       | .ok (.returned bytes) =>
           if context.construction then pure (.constructorReturned updated bytes)
-          else pure (.reverted updated .typeMismatch)
+          else pure (.rawReturned updated bytes)
       | .ok (.normal outputs memory) =>
           let writes := (assembly.externals.zip outputs.toList).zipIdx.filter
             (fun (_, index) => assembly.writesExternal index)
@@ -11404,7 +11410,7 @@ def FunctionDef.callBodyResult (function : FunctionDef)
   | Result.normal runtime' =>
       match function.collectReturns runtime' with
       | Except.ok values =>
-          CallResult.returned { runtime'.state with constructorOutput? := none }
+          CallResult.returned { runtime'.state with constructorOutput? := none, rawReturnData? := none }
             (values.map Value.untagFixedBytes)
       | Except.error err =>
           CallResult.reverted state err.untagFixedBytes
@@ -11412,21 +11418,23 @@ def FunctionDef.callBodyResult (function : FunctionDef)
       if values.isEmpty then
         match function.collectReturns runtime' with
         | Except.ok namedValues =>
-            CallResult.returned { runtime'.state with constructorOutput? := none }
+            CallResult.returned { runtime'.state with constructorOutput? := none, rawReturnData? := none }
               (namedValues.map Value.untagFixedBytes)
         | Except.error err =>
             CallResult.reverted state err.untagFixedBytes
       else
         match function.coerceReturnValues runtime' values with
         | Except.ok coerced =>
-            CallResult.returned { runtime'.state with constructorOutput? := none }
+            CallResult.returned { runtime'.state with constructorOutput? := none, rawReturnData? := none }
               (coerced.map Value.untagFixedBytes)
         | Except.error err =>
             CallResult.reverted state err.untagFixedBytes
   | Result.constructorReturned r code =>
-      CallResult.returned {r.state with constructorOutput? := some code} []
+      CallResult.returned {r.state with constructorOutput? := some code, rawReturnData? := none} []
+  | Result.rawReturned r bytes =>
+      CallResult.returned {r.state with constructorOutput? := none, rawReturnData? := some bytes} []
   | Result.selfdestructed runtime' =>
-      CallResult.returned { runtime'.state with constructorOutput? := none } []
+      CallResult.returned { runtime'.state with constructorOutput? := none, rawReturnData? := none } []
   | Result.reverted runtime' revert =>
       let _ := runtime'
       CallResult.reverted state revert.untagFixedBytes
@@ -11516,6 +11524,7 @@ inductive FunctionExitKind where
   | bareReturnCollectsNamedReturns
   | explicitReturnValues
   | constructorReturnsCode
+  | returnsRawBytes
   | selfdestructReturnsEmpty
   | revertRollsBack
   | invalidControlReverts
@@ -11529,6 +11538,7 @@ def FunctionExitKind.ofBodyResult : Result -> FunctionExitKind
       else
         FunctionExitKind.explicitReturnValues
   | Result.constructorReturned _ _ => FunctionExitKind.constructorReturnsCode
+  | Result.rawReturned _ _ => FunctionExitKind.returnsRawBytes
   | Result.selfdestructed _ => FunctionExitKind.selfdestructReturnsEmpty
   | Result.reverted _ _ => FunctionExitKind.revertRollsBack
   | Result.broke _ => FunctionExitKind.invalidControlReverts
