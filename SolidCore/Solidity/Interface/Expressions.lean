@@ -8288,6 +8288,15 @@ def Expr.anfHoist
       | Expr.call callee args =>
           let args := Expr.reorderNamedInternalCallArgs functions freeFunctions
             env callee args
+          -- Evaluate a call-valued receiver before evaluating the arguments.
+          let (cTarget, targetPre, callee') :=
+            match callee with
+            | Expr.member receiver _ =>
+                if (Expr.anfHoistableCallTy? functions freeFunctions env
+                    externalCallKindEnv storageNames receiver).isSome then
+                  rec1 c callee
+                else (c, [], callee)
+            | _ => (c, [], callee)
           -- solc's legacy codegen evaluates addmod/mulmod arguments from the
           -- modulus back to the first operand. The generic call schedule is
           -- left-to-right, so hoist side-effecting nested calls in the builtin
@@ -8297,7 +8306,7 @@ def Expr.anfHoist
             | Expr.ident name,
                 [Arg.positional a, Arg.positional b, Arg.positional m] =>
                 if name == "addmod" || name == "mulmod" then
-                  let (c1, pm, m') := rec1 c m
+                  let (c1, pm, m') := rec1 cTarget m
                   let (c2, pb, b') := rec1 c1 b
                   let (c3, pa, a') := rec1 c2 a
                   -- A later hoisted operand can mutate storage read by an
@@ -8322,8 +8331,8 @@ def Expr.anfHoist
                   , pm ++ mpre ++ pb ++ bpre ++ pa
                   , [Arg.positional a', Arg.positional b'', Arg.positional m''] )
                 else
-                  recArgs c args
-            | _, _ => recArgs c args
+                  recArgs cTarget args
+            | _, _ => recArgs cTarget args
           match Expr.anfHoistableCallTy? functions freeFunctions env
               externalCallKindEnv storageNames (Expr.call callee args) with
           | some retTy =>
@@ -8338,10 +8347,10 @@ def Expr.anfHoist
               let decl := Stmt.varDecl
                 [{ name := some t, ty := some (Ty.anfTempTy retTy),
                    location := location }]
-                (some (Expr.call callee args'))
-              (cArgs + 1, apre ++ [decl], Expr.ident t)
+                (some (Expr.call callee' args'))
+              (cArgs + 1, targetPre ++ apre ++ [decl], Expr.ident t)
           | none =>
-              (cArgs, apre, Expr.call callee args')
+              (cArgs, targetPre ++ apre, Expr.call callee' args')
       | Expr.callWithOptions callee opts args =>
           match Expr.anfHoistableCallTy? functions freeFunctions env
               externalCallKindEnv storageNames

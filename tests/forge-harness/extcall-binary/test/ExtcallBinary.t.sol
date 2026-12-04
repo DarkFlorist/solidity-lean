@@ -52,4 +52,8 @@ contract ExtcallBinaryForgeTest {
         (uint256 a, uint256 b) = target.tupleAssign();
         require(a == 3 && b == 6, "tuple assign");
     }
+
+    function testReceiverBeforeArgument() public {
+        require(target.receiverBeforeArgument() == 12, "receiver order");
+    }
 }

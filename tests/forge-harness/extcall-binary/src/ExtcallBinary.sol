@@ -22,6 +22,7 @@ pragma solidity ^0.8.35;
 // is self-contained so no user-typed state var blocks import.
 contract ExtcallBinaryHarnessTarget {
     uint256 private stored = 3;
+    uint256 private order;
 
     // Public single-return helpers used as external self-calls in binary operands.
     function n() public view returns (uint256) {
@@ -105,5 +106,24 @@ contract ExtcallBinaryHarnessTarget {
 
     function tupleAssign() external view returns (uint256 a, uint256 b) {
         (a, b) = this.tupleValues(tupleInputs());
+    }
+
+    function receiver() external returns (ExtcallBinaryHarnessTarget) {
+        order = order * 10 + 1;
+        return this;
+    }
+
+    function argument() internal returns (uint256) {
+        order = order * 10 + 2;
+        return order;
+    }
+
+    function identity(uint256 value) external pure returns (uint256) {
+        return value;
+    }
+
+    function receiverBeforeArgument() external returns (uint256) {
+        order = 0;
+        return this.receiver().identity(argument());
     }
 }
