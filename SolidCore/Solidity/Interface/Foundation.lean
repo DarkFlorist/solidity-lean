@@ -6871,9 +6871,13 @@ def Expr.externalCallDiscardCoreWithKindEnv? (storageNames : List Name)
     (expr : Expr)
     (argEnvLower : Ty -> Expr -> Option CoreExpr := fun _ _ => none) :
     Option CoreStmt :=
+  let returnTys :=
+    (Expr.externalCallDeclaredReturnTysWithKindEnv?
+      storageNames env externalCallKindEnv expr).getD []
+  -- The compiler checks the return ABI even when the caller ignores the value.
   Expr.externalCallWithReturnsCoreWithKindEnv?
     (argEnvLower := argEnvLower)
-    storageNames env externalCallKindEnv "__ext" [] expr
+    storageNames env externalCallKindEnv "__ext" returnTys expr
     (fun _ => SolidCore.Solidity.Source.Stmt.skip)
 
 def Expr.externalCallDiscardCoreWithTypeEnv? (storageNames : List Name)

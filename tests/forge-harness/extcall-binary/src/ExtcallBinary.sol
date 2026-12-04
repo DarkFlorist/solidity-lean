@@ -21,6 +21,11 @@ pragma solidity ^0.8.35;
 // exercises real solc/EVM execution against the deployed contract. The contract
 // is self-contained so no user-typed state var blocks import.
 contract ExtcallBinaryHarnessTarget {
+    struct ReadContext {
+        ExtcallBinaryHarnessTarget reader;
+        uint256 value;
+    }
+
     uint256 private stored = 3;
     uint256 private order;
 
@@ -126,6 +131,21 @@ contract ExtcallBinaryHarnessTarget {
 
     function identity(uint256 value) external pure returns (uint256) {
         return value;
+    }
+
+    function checkIndexedReceiver(ReadContext calldata context) external view returns (uint256) {
+        require(context.reader.identity(context.value) == 7, "unexpected value");
+        return context.value;
+    }
+
+    function appendDigit(uint256 digit) external returns (uint256) {
+        order = order * 10 + digit;
+        return order;
+    }
+
+    function tupleReturnOrder() external returns (uint256, uint256, uint256) {
+        order = 0;
+        return (order, this.appendDigit(3), this.appendDigit(4));
     }
 
     function receiverBeforeArgument() external returns (uint256) {

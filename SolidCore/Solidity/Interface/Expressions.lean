@@ -8629,4 +8629,34 @@ def Stmt.anfNormalizeSelf?
       if pre.isEmpty then none else done pre (Stmt.revertCall e')
   | _ => none
 
+/-- Snapshot the scalar components of a tuple return in source order when an
+    external call in a component needs a statement prelude. -/
+def Stmt.anfNormalizeExternalTupleReturn?
+    (structEnv : StructEnv) (functions freeFunctions : List FunctionDecl)
+    (env : TypeEnv) (externalCallKindEnv : ExternalCallKindEnv)
+    (storageNames : List Name) (returnTys : List Ty) (items : List TupleItem) :
+    Option Stmt := do
+  if returnTys.length != items.length || returnTys.any (fun ty => (Ty.anfHoistLocation? ty).isSome)
+    then none else some ()
+  let step := fun (acc : Nat × Bool × List Stmt × List TupleItem) (component : Ty × TupleItem) => do
+    let (counter, foundExternal, preceding, outputs) := acc
+    let (ty, item) := component
+    let .value expr := item | none
+    let (next, prelude, value) :=
+      Expr.anfHoist functions freeFunctions env externalCallKindEnv storageNames anfHoistFuel counter expr
+    let hasExternal := prelude.any fun stmt =>
+      match stmt with
+      | .varDecl _ (some (.call (.member ..) _))
+      | .varDecl _ (some (.callWithOptions (.member ..) _ _)) => true
+      | _ => false
+    -- Downstream call lowering can allocate its own ANF locals in this block.
+    let temp := "_sol_tuple_return_" ++ toString next
+    let decl := Stmt.varDecl [{ name := some temp, ty := some ty }] (some value)
+    some (next + 1, foundExternal || hasExternal, preceding ++ prelude ++ [decl],
+      outputs ++ [.value (.ident temp)])
+  let (_, foundExternal, prelude, outputs) ← (returnTys.zip items).foldlM step (0, false, [], [])
+  if !foundExternal then none else
+    some (Stmt.annotateAbi env (Stmt.resolveStructs structEnv env
+      (Stmt.block (prelude ++ [Stmt.returnValues (some (.tuple outputs))]))))
+
 end SolidCore.Solidity.Executable

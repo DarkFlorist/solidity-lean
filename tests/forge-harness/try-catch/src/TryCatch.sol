@@ -23,6 +23,11 @@ contract TryCatchHarnessTarget {
 }
 
 contract TryCatchHarnessCaller {
+    function discardResultWithoutTry(TryCatchHarnessTarget target) external returns (uint256) {
+        target.ok(4);
+        return 9;
+    }
+
     function discardResult(TryCatchHarnessTarget target) external returns (uint256) {
         try target.ok(4) {
             return 9;

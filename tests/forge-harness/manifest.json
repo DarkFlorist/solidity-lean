@@ -719,6 +719,11 @@
       "expect": "true"
      },
      {
+      "label": "nestedArgumentsPrecedeTupleTargetIndex",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.TupleLhsIndexCall.importedSourceUnit \"TupleLhsIndexCallHarnessTarget\" \"runNestedArguments\" SolidCore.Solidity.Source.State.empty [] 3457",
+      "expect": "Except.ok true"
+     },
+     {
       "label": "importedArrayIndexCall",
       "expr": "(do\n  let ret \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedOwnCallWordMatches 256 SolidCore.Solidity.SolcAstImport.TupleLhsIndexCall.importedContract \"runArray\" SolidCore.Solidity.Source.State.empty [] 1\n  let st \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedOwnCallState 256 SolidCore.Solidity.SolcAstImport.TupleLhsIndexCall.importedContract \"runArray\" SolidCore.Solidity.Source.State.empty []\n  let x0 \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedOwnCallWordMatches 256 SolidCore.Solidity.SolcAstImport.TupleLhsIndexCall.importedContract \"getXs\" st [SolidCore.Solidity.Source.Value.word 0] 3\n  let zz \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedOwnCallWordMatches 256 SolidCore.Solidity.SolcAstImport.TupleLhsIndexCall.importedContract \"getZ\" st [] 4\n  Except.ok (ret && x0 && zz))",
       "expect": "Except.ok true"
@@ -1703,6 +1708,11 @@
       "expect": "true"
      },
      {
+      "label": "tupleReturnEvaluatesComponentsInOrder",
+      "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"tupleReturnOrder\") SolidCore.Solidity.Source.State.empty [] with | .ok (.returned _ [.word 0, .word 3, .word 34]) => true | _ => false)",
+      "expect": "true"
+     },
+     {
       "label": "conditionalTupleAssignmentReturns",
       "expr": "(match SolidCore.Solidity.TypeCheck.CheckedInput.contract SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" with | .error _ => false | .ok contract => match SolidCore.Solidity.TypeCheck.CheckedContract.call 10000 contract (.name \"tupleAssignConditional\") SolidCore.Solidity.Source.State.empty [.word 0] with | .ok (.returned _ [.word 9, .word 12]) => true | _ => false)",
       "expect": "true"
@@ -2352,6 +2362,11 @@
       "label": "commonTypecheckerTryCatchStaticDiscipline",
       "expr": "SolidCore.Solidity.TypeCheck.Examples.tryCatchStaticDisciplineMatches",
       "expect": "true"
+     },
+     {
+      "label": "discardedResultStillRequiresValidAbi",
+      "expr": "(do\n  let output \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedHighLevelExternalWordOutput 5\n  let contract \u2190 SolidCore.Solidity.TypeCheck.CheckedInput.contract\n    SolidCore.Solidity.SolcAstImport.TryCatch.importedSourceUnit \"TryCatchHarnessCaller\"\n  let invoke := fun bytes => do\n    let response \u2190 SolidCore.Solidity.TypeCheck.Examples.checkedHighLevelExternalResult\n      .staticcall \"ok(uint256)\" [.uint256] [.word 4] bytes\n    SolidCore.Solidity.TypeCheck.CheckedContract.callFunctionWithContextUnderResponder 64\n      (SolidCore.Solidity.Source.responderOfResults [response] []) contract \"discardResultWithoutTry\"\n      { contract.core.context with accountCodes := [(0xbeef, [1])] }\n      SolidCore.Solidity.Source.State.empty [.word 0xbeef]\n  let valid \u2190 invoke output\n  let malformed \u2190 invoke []\n  match valid, malformed with\n  | .returned _ [.word 9], .reverted _ _ => Except.ok true\n  | _, _ => Except.ok false)",
+      "expect": "Except.ok true"
      },
      {
       "label": "importedTrySuccess",

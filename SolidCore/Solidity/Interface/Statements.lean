@@ -9918,7 +9918,9 @@ def Stmt.anfPreprocess (structEnv : StructEnv) (internalFuel : Nat)
               else
                 Stmt.anfNormalizeSelf? structEnv functions freeFunctions env
                   externalCallKindEnv storageNames eventIndexedEnv stmt1
-          | Stmt.returnValues (some (Expr.tuple _)) => none
+          | Stmt.returnValues (some (Expr.tuple items)) =>
+              Stmt.anfNormalizeExternalTupleReturn? structEnv functions freeFunctions env
+                externalCallKindEnv storageNames returnTys items
           | Stmt.returnValues
               (some (Expr.call (Expr.typeName _)
                 [Arg.positional (Expr.member _ "selector")])) => none
@@ -9937,6 +9939,17 @@ def Stmt.anfPreprocess (structEnv : StructEnv) (internalFuel : Nat)
                   Stmt.anfNormalizeSelf? structEnv functions freeFunctions env
                     externalCallKindEnv storageNames eventIndexedEnv stmt1
           | Stmt.expr (Expr.member _ "selector") => none
+          | Stmt.expr (Expr.assign (Expr.tuple targets) AssignOp.assign rhs@(Expr.call (Expr.ident _) _)) =>
+              -- Normalize the arguments without hoisting the assignment targets.
+              -- The tuple lowering still evaluates their indexes after the call.
+              match Expr.anfHoist functions freeFunctions env externalCallKindEnv
+                  storageNames anfHoistFuel 0 rhs with
+              | (_, prelude@(_ :: _), call@(Expr.call (Expr.ident _) _)) =>
+                  some (Stmt.annotateAbi env
+                    (Stmt.resolveStructs structEnv env
+                      (Stmt.block (prelude ++
+                        [Stmt.expr (Expr.assign (Expr.tuple targets) AssignOp.assign call)]))))
+              | _ => none
           | Stmt.expr (Expr.assign (Expr.tuple _) _ _) => none
           | _ =>
               Stmt.anfNormalizeSelf? structEnv functions freeFunctions env

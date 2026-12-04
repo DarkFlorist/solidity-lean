@@ -64,6 +64,17 @@ contract ExtcallBinaryForgeTest {
         require(target.receiverBeforeArgument() == 12, "receiver order");
     }
 
+    function testIndexedReceiver() public view {
+        ExtcallBinaryHarnessTarget.ReadContext memory context =
+            ExtcallBinaryHarnessTarget.ReadContext(target, 7);
+        require(target.checkIndexedReceiver(context) == 7, "indexed receiver");
+    }
+
+    function testTupleReturnEvaluatesComponentsInOrder() public {
+        (uint256 beforeCalls, uint256 first, uint256 second) = target.tupleReturnOrder();
+        require(beforeCalls == 0 && first == 3 && second == 34, "tuple return order");
+    }
+
     function testCastReceiverBeforeArgument() public {
         require(target.castReceiverBeforeArgument() == 12, "cast receiver order");
     }
