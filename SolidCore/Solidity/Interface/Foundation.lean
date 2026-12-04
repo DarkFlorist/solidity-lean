@@ -6197,29 +6197,24 @@ def ExternalCallKindEntry.namedArgExprs? (entry : ExternalCallKindEntry)
 -- `Expr.toCoreFixedBytesLiteralAs?` — the SAME conversion TypeCheck already
 -- accepts (`toCoreFixedBytesLiteralAs?` / `Literal.toFixedBytesWord?`).
 --
--- Every other implicit conversion (number literal ⇒ `uintN`/`intN`, an exact
--- match, …) is byte-identical to the env-free encoding: a number literal's
--- `uint256` word equals its `uintN` word, so those keep the plain path — when the
--- arg's `abiTy?` already equals the parameter type, and otherwise
--- `toCoreFixedBytesLiteralAs?` returns `none` for non-`bytesN` targets so this
--- function returns `none` and the caller falls back to the env-free lowering
--- (whose bytes are already correct there). This mirrors solc's overload
--- resolution: any literal convertible to two distinct parameter types is
--- rejected by solc as ambiguous, so a lowered (accepted) call always has a
--- unique applicable signature.
+-- Integer literals also need the declared parameter type to select the
+-- correct overload, even when their ABI word is unchanged.
 def Expr.toAbiEncodeArgAgainst? (storageNames : List Name) (paramTy : Ty)
-    (expr : Expr) : Option (CoreTy × CoreExpr) :=
-  match Expr.abiTy? storageNames expr with
-  | some ty =>
-      if ty == paramTy then do
-        let coreTy ← Ty.toCore? ty
-        let coreExpr ← Expr.toCore? storageNames expr
-        some (coreTy, coreExpr)
-      else do
-        let coreTy ← Ty.toCore? paramTy
-        let coreExpr ← Expr.toCoreFixedBytesLiteralAs? paramTy expr
-        some (coreTy, coreExpr)
-  | none => none
+    (expr : Expr) : Option (CoreTy × CoreExpr) := do
+  let coreTy ← Ty.toCore? paramTy
+  let coreExpr ←
+    if Expr.abiTy? storageNames expr == some paramTy then
+      Expr.toCore? storageNames expr
+    else
+      match paramTy, expr with
+      | Ty.bytes, Expr.literal (Literal.string _)
+      | Ty.bytes, Expr.literal (Literal.unicodeString _) =>
+          Expr.toCore? storageNames expr
+      | _, _ =>
+          (Expr.toCoreFixedBytesLiteralAs? paramTy expr).orElse
+            (fun _ => if Expr.isRawNumberLiteralExpression expr then
+              Expr.toCoreNumericLiteralAs? paramTy expr else none)
+  some (coreTy, coreExpr)
 
 -- Zip the DECLARED parameter types with the (already param-ordered, positional)
 -- argument expressions, encoding each against its parameter type. Length

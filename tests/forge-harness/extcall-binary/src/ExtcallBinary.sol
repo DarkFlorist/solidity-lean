@@ -42,6 +42,32 @@ contract ExtcallBinaryHarnessTarget is ILimitReader {
         return 5;
     }
 
+    function smallUniverse() external pure returns (uint248) { return 7; }
+
+    function smallClock(uint248 universe, uint48 stamp) external pure returns (uint48) {
+        return uint48(universe) + stamp;
+    }
+
+    function literalOverload(uint48) external pure returns (uint256) { return 1; }
+    function literalOverload(uint256) external pure returns (uint256) { return 2; }
+
+    function explicitLiteralType() external view returns (uint256) {
+        return this.literalOverload(uint256(0));
+    }
+
+    function literalPayloadLength(bytes calldata data) external pure returns (uint256) {
+        return data.length;
+    }
+
+    function stringLiteralAsCallBytes() external view returns (uint256) {
+        return this.literalPayloadLength("") + this.literalPayloadLength(unicode"é");
+    }
+
+    function narrowLiteralCall(uint48 deadline) external view returns (uint48) {
+        if (deadline == 0) deadline = this.smallClock(this.smallUniverse(), 0) + 10;
+        return deadline;
+    }
+
     function concreteReader() external view returns (ExtcallBinaryHarnessTarget) {
         return this;
     }

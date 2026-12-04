@@ -1708,6 +1708,21 @@
       "expect": "true"
      },
      {
+      "label": "explicitIntegerLiteralTypeKeepsOverload",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"explicitLiteralType\" SolidCore.Solidity.Source.State.empty [] 2",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "stringLiteralUsesDeclaredBytesParameter",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"stringLiteralAsCallBytes\" SolidCore.Solidity.Source.State.empty [] 2",
+      "expect": "Except.ok true"
+     },
+     {
+      "label": "nestedCallUsesDeclaredIntegerTypeForLiteral",
+      "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"narrowLiteralCall\" SolidCore.Solidity.Source.State.empty [.word 0] 17",
+      "expect": "Except.ok true"
+     },
+     {
       "label": "convertsConcreteCallResultToDeclaredInterface",
       "expr": "SolidCore.Solidity.TypeCheck.Examples.checkedCallWordMatches 256 SolidCore.Solidity.SolcAstImport.ExtcallBinary.importedSourceUnit \"ExtcallBinaryHarnessTarget\" \"checkImplicitContractResult\" SolidCore.Solidity.Source.State.empty [] 5",
       "expect": "Except.ok true"

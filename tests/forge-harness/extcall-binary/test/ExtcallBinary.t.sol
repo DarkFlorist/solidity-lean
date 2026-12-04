@@ -53,6 +53,19 @@ contract ExtcallBinaryForgeTest {
         require(a == 3 && b == 6, "tuple assign");
     }
 
+    function testExplicitLiteralTypeKeepsOverload() public view {
+        require(target.explicitLiteralType() == 2, "wrong overload");
+    }
+
+    function testStringLiteralAsCallBytes() public view {
+        require(target.stringLiteralAsCallBytes() == 2, "string literal bytes");
+    }
+
+    function testNarrowLiteralCall() public view {
+        require(target.narrowLiteralCall(0) == 17, "nested narrow literal");
+        require(target.narrowLiteralCall(9) == 9, "conditional narrow literal");
+    }
+
     function testImplicitContractResultConversion() public view {
         require(target.checkImplicitContractResult() == 5, "contract result conversion");
     }
