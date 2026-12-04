@@ -179,6 +179,29 @@ class DirectImportTests(unittest.TestCase):
             ast = graph.for_contract("Panic.sol", "PanicFixture")
             return importer.render_module(ast, "Panic.sol", "PanicFixture", "DirectImport", True)
 
-        self.assertIn('.mstore 32 (.read (.external 0)), .revert 28 36', render(source))
-        with self.assertRaisesRegex(importer.ImportError, "mstore extends outside scratch memory"):
+        self.assertIn('.mstore (.literal 32) (.read (.external 0)), .revert (.literal 28) (.literal 36)', render(source))
+        with self.assertRaisesRegex(importer.ImportError, "mstore overlaps the reserved memory words"):
             render(source.replace("mstore(32, code)", "mstore(33, code)"))
+
+    def test_imports_computed_temporary_memory_offsets(self):
+        source = """
+            pragma solidity ^0.8.28;
+            contract MemoryFixture {
+                function shifted(uint256 word) external pure returns (uint256 result) {
+                    assembly ("memory-safe") {
+                        let ptr := mload(0x40)
+                        mstore(add(ptr, 32), word)
+                        result := mload(add(ptr, 33))
+                    }
+                }
+            }
+        """
+        output = compile_solc(
+            self.compiler, {"Memory.sol": source}, {"*": {"": ["ast"]}},
+        )
+        graph = importer.AnalyzedSourceGraph(output)
+        ast = graph.for_contract("Memory.sol", "MemoryFixture")
+        lean = importer.render_module(ast, "Memory.sol", "MemoryFixture", "DirectImport", True)
+        self.assertIn('.declare "ptr" (.mload (.literal 64))', lean)
+        self.assertIn('.mstore (.binary .add (.read (.local "ptr")) (.literal 32))', lean)
+        self.assertIn('.mload (.binary .add (.read (.local "ptr")) (.literal 33))', lean)

@@ -1275,6 +1275,7 @@ structure Runtime where
   /-- Bytes in the current EVM frame's 0x00..0x3f scratch area. Missing
       trailing bytes are zero. Internal calls share this frame. -/
   scratch : List Byte := []
+  yulTemporaryMemory : List (Nat × Byte) := []
   deriving Repr
 
 def Runtime.loadScratchWord (runtime : Runtime) (offset : Nat) : Word :=
@@ -9938,17 +9939,22 @@ def Stmt.eval (fuel : Nat) (table : FunctionTable) (context : Context)
                 | some value => value.forceAbiLazy
                 | none => .error .typeMismatch
               value.expectWord
-            let outcome ← (InlineYul.run assembly.body inputs.toArray runtime.scratch).mapError
+            let memory : InlineYul.Memory :=
+              { scratch := runtime.scratch
+                freePointer := runtime.nextMemoryByte
+                temporary := runtime.yulTemporaryMemory }
+            let outcome ← (InlineYul.run assembly.body inputs.toArray memory).mapError
               (fun _ => RevertData.typeMismatch)
             match outcome with
             | .reverted bytes => .error (RevertData.fromRawBytes bytes)
-            | .normal outputs scratch =>
+            | .normal outputs memory =>
                 let writes := (assembly.externals.zip outputs.toList).zipIdx.filter
                   (fun (_, index) => assembly.writesExternal index)
                 writes.foldlM (fun current ((name, word), _) =>
                   match current.assignLocalRaw? name (.word word) with
                   | some updated => .ok updated
-                  | none => .error .typeMismatch) { runtime with scratch }
+                  | none => .error .typeMismatch)
+                  { runtime with scratch := memory.scratch, yulTemporaryMemory := memory.temporary }
           match result with
           | .ok updated => pure (.normal updated)
           | .error error => pure (.reverted runtime error)

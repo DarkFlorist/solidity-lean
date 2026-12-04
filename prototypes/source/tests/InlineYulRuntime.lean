@@ -24,7 +24,7 @@ private def checksPanicBytes : Bool :=
   let runtime := (Runtime.ofState State.empty).declareLocal "code" (.word 0x11)
   let assembly : InlineYul.Block :=
     { externals := ["code"]
-      body := [.mstore 0 (.literal 0x4e487b71), .mstore 32 (.read (.external 0)), .revert 28 36] }
+      body := [.mstore (.literal 0) (.literal 0x4e487b71), .mstore (.literal 32) (.read (.external 0)), .revert (.literal 28) (.literal 36)] }
   match SolI.runFromContext 1 context (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
   | .ok (.reverted _ (.raw bytes)) =>
       bytes == [0x4e, 0x48, 0x7b, 0x71] ++ List.replicate 31 0 ++ [0x11]
@@ -47,3 +47,24 @@ private def checksReadOnlyBool : Bool :=
   | _ => false
 
 #guard checksReadOnlyBool
+
+private def checksTemporaryMemory : Bool :=
+  let context := Context.empty
+  let runtime := (Runtime.ofState State.empty).declareLocal "output" (.word 0)
+  let runtime := { runtime with nextMemoryByte := 0xc0 }
+  let assembly : InlineYul.Block :=
+    { externals := ["output"]
+      body :=
+        [.declare "ptr" (.mload (.literal 0x40)),
+         .mstore (.read (.local "ptr")) (.literal 42),
+         .assign (.external 0) (.mload (.read (.local "ptr")))] }
+  match SolI.runFromContext 1 context (Stmt.eval 1 [] context runtime (.inlineYul assembly)) with
+  | .ok (.normal updated) =>
+      match updated.lookupLocal? "output" with
+      | some (.word word) =>
+          word == 42 && updated.nextMemoryByte == 0xc0 &&
+          updated.scratch.isEmpty && updated.yulTemporaryMemory.lookup 0xdf == some 42
+      | _ => false
+  | _ => false
+
+#guard checksTemporaryMemory

@@ -2,8 +2,8 @@ import SolidCore.Solidity.Shared.Precompile
 
 /-! Straight-line inline Yul word operations. The enclosing Solidity
 interpreter supplies the external word bindings. Yul declarations remain
-local to the assembly block. The block can access the Solidity frame’s
-64-byte scratch area. -/
+local to the assembly block. Word loads and stores share the Solidity
+scratch area and unused memory beyond the free-memory pointer. -/
 namespace SolidCore.Solidity.InlineYul
 
 open Shared
@@ -37,13 +37,14 @@ inductive Expr where
   | isZero (value : Expr)
   | binary (op : BinaryOp) (left right : Expr)
   | mulmod (left right modulus : Expr)
+  | mload (offset : Expr)
   deriving Repr
 
 inductive Stmt where
   | declare (name : String) (value : Expr)
   | assign (target : Ref) (value : Expr)
-  | mstore (offset : Nat) (value : Expr)
-  | revert (offset size : Nat)
+  | mstore (offset value : Expr)
+  | revert (offset size : Expr)
   deriving Repr
 
 structure Block where
@@ -57,13 +58,55 @@ inductive Error where
   | unknownLocal (name : String)
   | unknownExternal (index : Nat)
   | duplicateLocal (name : String)
-  | scratchBounds (offset size : Nat)
+  | memoryBounds (offset size : Nat)
   deriving Repr
+
+def scratchSize : Nat := 64
+
+structure Memory where
+  scratch : List Nat := []
+  freePointer : Word := 0x80
+  temporary : List (Nat × Nat) := []
+  deriving Repr
+
+private def paddedPrefix (size : Nat) (bytes : List Nat) : List Nat :=
+  bytes.take size ++ List.replicate (size - bytes.length) 0
+
+def Memory.readBytes (memory : Memory) (offset size : Nat) : Except Error (List Nat) :=
+  if size == 0 then pure []
+  else if offset + size ≤ 0x80 then
+    let reserved := paddedPrefix scratchSize memory.scratch ++
+      Precompile.wordBytesBE memory.freePointer ++ List.replicate 32 0
+    pure ((reserved.drop offset).take size)
+  else if max 0x80 memory.freePointer ≤ offset then
+    pure ((List.range size).map fun i => (memory.temporary.lookup (offset + i)).getD 0)
+  else
+    throw (.memoryBounds offset size)
+
+def Memory.readWord (memory : Memory) (offset : Nat) : Except Error Word :=
+  Precompile.bytesToWordBE <$> memory.readBytes offset 32
+
+def Memory.writeBytes (memory : Memory) (offset : Nat) (bytes : List Nat) : Except Error Memory :=
+  let finish := offset + bytes.length
+  if bytes.isEmpty then pure memory
+  else if finish ≤ scratchSize then
+    pure { memory with scratch := paddedPrefix offset memory.scratch ++
+      bytes ++ memory.scratch.drop finish }
+  else if max 0x80 memory.freePointer ≤ offset then
+    let written := bytes.zipIdx.map fun (byte, i) => (offset + i, byte)
+    let previous := memory.temporary.filter fun (address, _) =>
+      address < offset || finish ≤ address
+    pure { memory with temporary := written ++ previous }
+  else
+    throw (.memoryBounds offset bytes.length)
+
+def Memory.writeWord (memory : Memory) (offset : Nat) (word : Word) : Except Error Memory :=
+  memory.writeBytes offset (Precompile.wordBytesBE word)
 
 private structure Frame where
   locals : Bindings := []
   externals : Array Word
-  scratch : List Nat
+  memory : Memory
 
 private def Frame.read (frame : Frame) : Ref → Except Error Word
   | .local name =>
@@ -98,11 +141,44 @@ private def Expr.eval (frame : Frame) : Expr → Except Error Word
       let r ← right.eval frame
       let l ← left.eval frame
       pure (mulmodWord l r m)
+  | .mload offset => do
+      frame.memory.readWord (← offset.eval frame)
 
-def scratchSize : Nat := 64
+private def Ref.check (externals : Nat) (locals : List String) : Ref → Except Error Unit
+  | .local name =>
+      if locals.contains name then pure () else throw (.unknownLocal name)
+  | .external index =>
+      if index < externals then pure () else throw (.unknownExternal index)
 
-private def paddedPrefix (size : Nat) (bytes : List Nat) : List Nat :=
-  bytes.take size ++ List.replicate (size - bytes.length) 0
+private def Expr.check (externals : Nat) (locals : List String) : Expr → Except Error Unit
+  | .literal _ => pure ()
+  | .read ref => ref.check externals locals
+  | .bitNot value | .isZero value | .mload value => value.check externals locals
+  | .binary _ left right => do
+      left.check externals locals
+      right.check externals locals
+  | .mulmod left right modulus => do
+      left.check externals locals
+      right.check externals locals
+      modulus.check externals locals
+
+private def checkStmts (externals : Nat) (locals : List String) : List Stmt → Except Error Unit
+  | [] => pure ()
+  | .declare name value :: rest => do
+      if locals.contains name then throw (.duplicateLocal name)
+      value.check externals locals
+      checkStmts externals (name :: locals) rest
+  | .assign target value :: rest => do
+      value.check externals locals
+      target.check externals locals
+      checkStmts externals locals rest
+  | .mstore offset value :: rest | .revert offset value :: rest => do
+      offset.check externals locals
+      value.check externals locals
+      checkStmts externals locals rest
+
+def Block.check (assembly : Block) : Except Error Unit :=
+  checkStmts assembly.externals.length [] assembly.body
 
 def Block.writesExternal (assembly : Block) (index : Nat) : Bool :=
   assembly.body.any fun
@@ -115,12 +191,12 @@ def Block.alwaysReverts (assembly : Block) : Bool :=
     | _ => false
 
 inductive Result where
-  | normal (externals : Array Word) (scratch : List Nat)
+  | normal (externals : Array Word) (memory : Memory)
   | reverted (bytes : List Nat)
   deriving Repr
 
 private def evalStmts (frame : Frame) : List Stmt → Except Error Result
-  | [] => pure (.normal frame.externals frame.scratch)
+  | [] => pure (.normal frame.externals frame.memory)
   | .declare name value :: rest => do
       if (frame.locals.lookup name).isSome then
         throw (.duplicateLocal name)
@@ -131,20 +207,19 @@ private def evalStmts (frame : Frame) : List Stmt → Except Error Result
       evalStmts (← frame.assign target word) rest
   | .mstore offset value :: rest => do
       let word ← value.eval frame
-      if offset + 32 > scratchSize then
-        throw (.scratchBounds offset 32)
-      let scratch := paddedPrefix offset frame.scratch ++
-        Precompile.wordBytesBE word ++ frame.scratch.drop (offset + 32)
-      evalStmts { frame with scratch } rest
-  | .revert offset size :: _ =>
+      let offset ← offset.eval frame
+      let memory ← frame.memory.writeWord offset word
+      evalStmts { frame with memory } rest
+  | .revert offset size :: _ => do
+      let size ← size.eval frame
+      let offset ← offset.eval frame
       if size == 0 then pure (.reverted [])
-      else if offset + size > scratchSize then throw (.scratchBounds offset size)
-      else pure (.reverted (paddedPrefix size (frame.scratch.drop offset)))
+      else if offset + size > scratchSize then throw (.memoryBounds offset size)
+      else pure (.reverted (paddedPrefix size (frame.memory.scratch.drop offset)))
 
-/-- Run a block with its own local frame and the Solidity frame's scratch
-memory. A binding can be read or assigned only if it exists in its scope. -/
-def run (stmts : List Stmt) (externals : Array Word) (scratch : List Nat := []) :
+/-- Run a block with its own local scope and the Solidity frame's memory. -/
+def run (stmts : List Stmt) (externals : Array Word) (memory : Memory := {}) :
     Except Error Result :=
-  evalStmts { externals, scratch } stmts
+  evalStmts { externals, memory } stmts
 
 end SolidCore.Solidity.InlineYul

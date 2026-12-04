@@ -1667,6 +1667,8 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
         if name in {"not", "iszero"} and len(arguments) == 1:
             op = "bitNot" if name == "not" else "isZero"
             return f"(.{op} {expr(arguments[0])})"
+        if name == "mload" and len(arguments) == 1:
+            return f"(.mload {expr(arguments[0])})"
         if name == "mulmod" and len(arguments) == 3:
             return "(.mulmod " + " ".join(map(expr, arguments)) + ")"
         if name in {"add", "sub", "mul", "div", "mod", "eq", "lt", "gt", "or", "shr", "byte"} and len(arguments) == 2:
@@ -1696,16 +1698,15 @@ def inline_yul_from_node(node: dict[str, Any]) -> str:
             arguments = call["arguments"]
             if builtin not in {"mstore", "revert"} or len(arguments) != 2:
                 reject(f"unsupported statement builtin {builtin!r}")
-            offset = word_literal(arguments[0])
-            if builtin == "mstore":
-                if offset + 32 > 64:
-                    reject("mstore extends outside scratch memory")
-                body.append(f".mstore {offset} {expr(arguments[1])}")
-            else:
-                size = word_literal(arguments[1])
-                if size and offset + size > 64:
+            offset, operand = arguments
+            if builtin == "mstore" and offset["nodeType"] == "YulLiteral":
+                if 32 < word_literal(offset) < 128:
+                    reject("mstore overlaps the reserved memory words")
+            if builtin == "revert" and all(arg["nodeType"] == "YulLiteral" for arg in arguments):
+                start, size = map(word_literal, arguments)
+                if size and start + size > 64:
                     reject("revert reads outside scratch memory")
-                body.append(f".revert {offset} {size}")
+            body.append(f".{builtin} {expr(offset)} {expr(operand)}")
         else:
             reject(f"unsupported statement {kind}")
 

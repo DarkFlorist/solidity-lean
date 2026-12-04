@@ -11351,7 +11351,7 @@ def checkStmt (env : CheckEnv) :
           (TypeError.unsupported ("inline Yul requires a local uint256 or read-only bool: " ++ name))
       require (assembly.externals.eraseDups.length == assembly.externals.length)
         (TypeError.unsupported "duplicate inline Yul binding")
-      match Solidity.InlineYul.run assembly.body (Array.replicate assembly.externals.length 0) with
+      match assembly.check with
       | .ok _ => Except.ok { source := stmt }
       | .error error => Except.error (TypeError.unsupported ("inline Yul: " ++ reprStr error))
   | stmt@Solidity.Stmt.modifierPlaceholder => do

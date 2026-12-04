@@ -31,14 +31,39 @@ def agrees (a b : Nat) : Bool :=
   | _ => false
 
 
-#guard match run [.mstore 0 (.literal 0x4e487b71), .mstore 32 (.literal 17), .revert 28 36] #[] with
+#guard match run [.mstore (.literal 0) (.literal 0x4e487b71), .mstore (.literal 32) (.literal 17), .revert (.literal 28) (.literal 36)] #[] with
   | .ok (.reverted bytes) => bytes == [0x4e, 0x48, 0x7b, 0x71] ++ List.replicate 31 0 ++ [17]
   | _ => false
 
-#guard match run [.mstore 33 (.literal 7)] #[] with
-  | .error (.scratchBounds 33 32) => true
+#guard match run [.mstore (.literal 33) (.literal 7)] #[] with
+  | .error (.memoryBounds 33 32) => true
   | _ => false
 
-#guard match run [.mstore 1 (.literal 7)] #[] [42, 43] with
-  | .ok (.normal _ bytes) => bytes == [42] ++ List.replicate 31 0 ++ [7]
+#guard match run [.mstore (.literal 1) (.literal 7)] #[] { scratch := [42, 43] } with
+  | .ok (.normal _ memory) => memory.scratch == [42] ++ List.replicate 31 0 ++ [7]
+  | _ => false
+
+private def temporaryBlock : Block :=
+  { externals := ["output"]
+    body :=
+      [.declare "ptr" (.mload (.literal 0x40)),
+       .mstore (.binary .add (.read (.local "ptr")) (.literal 32)) (.literal 0x1200),
+       .assign (.external 0)
+         (.mload (.binary .add (.read (.local "ptr")) (.literal 33)))] }
+
+#guard match temporaryBlock.check with
+  | .ok _ => true
+  | _ => false
+
+#guard match run temporaryBlock.body #[0] { freePointer := 0xc0 } with
+  | .ok (.normal words memory) =>
+      words == #[0x120000] && memory.scratch.isEmpty &&
+      match run [.assign (.external 0) (.mload (.literal 0xe0))] #[0] memory with
+      | .ok (.normal observed _) => observed == #[0x1200]
+      | _ => false
+  | _ => false
+
+#guard match run [.assign (.external 0) (.mload (.literal 0x80))] #[0]
+    { freePointer := 0xc0 } with
+  | .error (.memoryBounds 0x80 32) => true
   | _ => false
