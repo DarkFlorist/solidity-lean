@@ -235,21 +235,19 @@ theorem sstore_eq {τ : EvmYul.OperationType}
   congr 1
   funext account
   congr 1
-  have hCur :
+  have currentStorageEq :
       (state.accountMap.find! state.executionEnv.codeOwner).1.storage.findD key ⟨0⟩ =
         currentStorageValue state state.executionEnv.codeOwner key := rfl
-  have hInit :
+  have initialStorageEq :
       (match state.σ₀.find? state.executionEnv.codeOwner with
         | none => (⟨0⟩ : EvmYul.UInt256)
         | some acc => acc.storage.findD key ⟨0⟩) =
         initialStorageValue state state.executionEnv.codeOwner key := by
     unfold initialStorageValue
     cases state.σ₀.find? state.executionEnv.codeOwner <;> rfl
-  simp only [hCur, sstoreRefundBalance]
-  -- Lean 4.36 no longer lets `cases` generalize the initial-storage lookup
-  -- under the dependent `Decidable` instances, so rewrite it pointwise.
+  simp only [currentStorageEq, sstoreRefundBalance]
   congr
-  all_goals exact hInit
+  all_goals exact initialStorageEq
 
 end CodeErasedState
 
