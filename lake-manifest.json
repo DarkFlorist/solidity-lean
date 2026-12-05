@@ -7,10 +7,10 @@
       "type": "git",
       "subDir": null,
       "scope": "",
-      "rev": "5378c72ab39c83dc737329368516db0cf4f9d4d9",
+      "rev": "61d13ec563e77b35bf24e1db2e39817918e6ca46",
       "name": "\u00abevm-interaction\u00bb",
       "manifestFile": "lake-manifest.json",
-      "inputRev": "5378c72ab39c83dc737329368516db0cf4f9d4d9",
+      "inputRev": "61d13ec563e77b35bf24e1db2e39817918e6ca46",
       "inherited": false,
       "configFile": "lakefile.lean"
     },

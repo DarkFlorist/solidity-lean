@@ -1,9 +1,6 @@
 import Lake
 open Lake DSL
 
--- Lean 4.36 ports of danrobinson/EVMYulLean @ b08573c and
--- danrobinson/evm-interaction @ c939817, hosted as `deps/*-lean-4.36` branches
--- of this repository until proper forks exist.
 require evmyul from git
   "https://github.com/DarkFlorist/solidity-lean.git" @ "c1ec6bf66f420fa73ddac363e7dc0bf65eec5f5f"
 
@@ -13,11 +10,12 @@ require evmyul from git
 -- hash-check (scripts/check_shared_interaction_hashes.py) guarantees its
 -- Simulation sources stay byte-identical to evm-compiler's.
 require «evm-interaction» from git
-  "https://github.com/DarkFlorist/solidity-lean.git" @ "5378c72ab39c83dc737329368516db0cf4f9d4d9"
+  "https://github.com/DarkFlorist/solidity-lean.git" @ "61d13ec563e77b35bf24e1db2e39817918e6ca46"
 
 package «solidity-lean» where
   leanOptions := #[
-    ⟨`maxHeartbeats, 1000000⟩
+    ⟨`maxHeartbeats, 1000000⟩,
+    ⟨`backward.do.legacy, true⟩
   ]
 
 -- The default root retains every proof and witness in the full build.
@@ -45,9 +43,10 @@ target specHuntNative pkg : Dynlib := do
     if seen.contains mod.pkg.keyName then return (seen, jobs)
     let libs ← mod.pkg.externLibs.mapM (·.static.fetch)
     return (seen.insert mod.pkg.keyName, jobs ++ libs)
+  let leanLibRunpath := s!"-Wl,-rpath,{← getLeanLibDir}"
   buildLeanSharedLib "specHuntNative"
     (pkg.sharedLibDir / nameToSharedLib "specHuntNative")
-    (objects ++ libraries) #[] #[] #[] (plugin := true)
+    (objects ++ libraries) #[] #[] #[leanLibRunpath] (plugin := true)
 
 -- Only witnesses load the native semantic plugin. Proofs and the semantic
 -- modules still elaborate normally; this introduces no alternative evaluator.
