@@ -152,6 +152,8 @@ private theorem evalList_mono_of (n m : Nat)
     cases v with
     | normal runtime' => exact ihRest runtime' hv
     | returned runtime' values => rfl
+    | constructorReturned runtime' bytes => rfl
+    | rawReturned runtime' bytes => rfl
     | selfdestructed runtime' => rfl
     | reverted runtime' err => rfl
     | broke runtime' => rfl
@@ -198,6 +200,8 @@ private theorem evalWhile_mono_step (n m : Nat)
         | normal r2 => exact hWhile _ _ _ _ _ hw2
         | continued r2 => exact hWhile _ _ _ _ _ hw2
         | returned r2 vs => rfl
+        | constructorReturned r2 bytes => rfl
+        | rawReturned r2 bytes => rfl
         | selfdestructed r2 => rfl
         | reverted r2 e => rfl
         | broke r2 => rfl
@@ -225,6 +229,8 @@ private theorem evalDoWhile_mono_step (n m : Nat)
   intro v hv
   cases v with
   | returned r' vs => rfl
+  | constructorReturned r' bytes => rfl
+  | rawReturned r' bytes => rfl
   | selfdestructed r' => rfl
   | reverted r' e => rfl
   | broke r' => rfl
@@ -307,6 +313,8 @@ private theorem evalFor_mono_step (n m : Nat)
         intro w hw2
         cases w with
         | returned r2 vs => rfl
+        | constructorReturned r2 bytes => rfl
+        | rawReturned r2 bytes => rfl
         | selfdestructed r2 => rfl
         | reverted r2 e => rfl
         | broke r2 => rfl
@@ -318,6 +326,8 @@ private theorem evalFor_mono_step (n m : Nat)
           cases u with
           | normal posted => exact hFor _ _ _ _ _ _ hu
           | returned r3 vs => rfl
+          | constructorReturned r3 bytes => rfl
+          | rawReturned r3 bytes => rfl
           | selfdestructed r3 => rfl
           | reverted r3 e => rfl
           | broke r3 => rfl
@@ -330,6 +340,8 @@ private theorem evalFor_mono_step (n m : Nat)
           cases u with
           | normal posted => exact hFor _ _ _ _ _ _ hu
           | returned r3 vs => rfl
+          | constructorReturned r3 bytes => rfl
+          | rawReturned r3 bytes => rfl
           | selfdestructed r3 => rfl
           | reverted r3 e => rfl
           | broke r3 => rfl
@@ -479,6 +491,8 @@ private theorem eval_mono_step (n m : Nat)
     intro v hv
     cases v with
     | returned r' vs => rfl
+    | constructorReturned r' bytes => rfl
+    | rawReturned r' bytes => rfl
     | selfdestructed r' => rfl
     | reverted r' e => rfl
     | broke r' => rfl
