@@ -972,15 +972,69 @@ contract Probe is Base {
                 + model
                 + """
 open SolidCore.Solidity
+def names (c : TypeCheck.CheckedContract) : List String := c.core.table.map (·.name)
 def main : IO Unit := do
   let c ← match TypeCheck.CheckedInput.contract HelperClosure.importedSourceUnit "Probe" with
     | .ok c => pure c
     | .error e => throw (IO.userError (reprStr e))
-  if (TypeCheck.CheckedInput.contract HelperClosure.importedSourceUnit "Seed").isOk then throw (IO.userError "root library unexpectedly skipped its own body")
+  -- The library as a root translates its own body, including the unreferenced
+  -- helper and its external call; the consumer carries only the reachable closure.
+  let seed ← match TypeCheck.CheckedInput.contract HelperClosure.importedSourceUnit "Seed" with
+    | .ok seed => pure seed
+    | .error e => throw (IO.userError s!"root library rejected: {reprStr e}")
+  unless (names seed).any (·.startsWith "__internal_unused(") do
+    throw (IO.userError s!"root library skipped its own body: {names seed}")
+  unless (names c).any (·.startsWith "__internal___library_Seed_add(") &&
+      (names c).any (·.startsWith "__internal___library_Seed_twice(") do
+    throw (IO.userError s!"consumer is missing a reachable library helper: {names c}")
+  if (names c).any (fun n => (n.splitOn "unused").length > 1) then
+    throw (IO.userError s!"consumer imported an unreachable library helper: {names c}")
   let .ok (.returned st _) := TypeCheck.CheckedContract.construct 100000 c Source.State.empty [] | throw (IO.userError "constructor call failed")
   match TypeCheck.CheckedContract.call 100000 c (.name "read") st [] with
   | .ok (.returned _ [.word 14,.word 12,.word 11,.word 9]) => pure ()
   | other => throw (IO.userError s!"missing constructor or function pointer dependency {repr other}")
+"""
+            )
+            subprocess.run(
+                ['lake', 'env', 'lean', '--run', probe], cwd=ROOT, check=True
+            )
+
+        # The root check reads the unreferenced helper's body: an ill-typed body,
+        # here a bool returned from a uint function, rejects the library.
+        typed = source.replace(
+            'function unused(Service s) internal { s.validate(); }',
+            'function unused(uint a) internal pure returns(uint) { return a; }',
+        )
+        self.assertNotEqual(typed, source)
+        ast = compile_solc(compiler, {'H.sol': typed}, {'*': {'': ['ast']}})[
+            'sources'
+        ]['H.sol']['ast']
+        helper = next(
+            f for f in walk(ast)
+            if f.get('nodeType') == 'FunctionDefinition' and f.get('name') == 'unused'
+        )
+        ret = next(r for r in walk(helper['body']) if r.get('nodeType') == 'Return')
+        ret['expression'] = {
+            'id': ret['expression']['id'], 'src': ret['expression']['src'],
+            'nodeType': 'Literal', 'kind': 'bool', 'value': 'true', 'hexValue': '74727565',
+            'isConstant': True, 'isLValue': False, 'isPure': True, 'lValueRequested': False,
+            'typeDescriptions': {'typeIdentifier': 't_bool', 'typeString': 'bool'},
+        }
+        model = importer.render_module(
+            ast, 'H.sol', 'Probe', 'SolidCore.Solidity.HelperClosureInvalid', True
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / 'HelperClosureInvalid.lean'
+            probe.write_text(
+                'import SolidCore.Solidity.Checked\n'
+                + model
+                + """
+open SolidCore.Solidity
+def main : IO Unit := do
+  match TypeCheck.CheckedInput.contract HelperClosureInvalid.importedSourceUnit "Seed" with
+  | .error (.expectedType (.uint 256) .bool) => pure ()
+  | .error e => throw (IO.userError s!"unexpected rejection {reprStr e}")
+  | .ok _ => throw (IO.userError "root library accepted an ill-typed helper body")
 """
             )
             subprocess.run(
