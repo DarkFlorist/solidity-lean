@@ -2081,6 +2081,328 @@ contract Caller { function read(Foreign f) public view returns(uint) { return f.
         self.assertEqual(members('Foreign'), ['S', 'm'])
 
 
+
+class ZoltarAssemblyTests(unittest.TestCase):
+    """The inline assembly in Zoltar's contracts: exact rewrites, and two blocks
+    kept as native `Stmt.inlineYul` because they read EVM frame state."""
+
+    def lowered(self, source, contract):
+        ast = compile_solc(compiler, {'Z.sol': source}, {'*': {'': ['ast']}})['sources']['Z.sol']['ast']
+        return lower_assembly(project(ast, contract))
+
+    @staticmethod
+    def synthetic_ids(ast):
+        # As Zoltar's check_contracts.py does before rendering: lowering
+        # temporaries get ids above every solc id; they are referenced by name.
+        nodes = [v for v in walk(ast) if isinstance(v, dict)]
+        fresh = max((v['id'] for v in nodes if isinstance(v.get('id'), int)), default=0)
+        for v in nodes:
+            if v.get('nodeType') == 'VariableDeclaration' and 'id' not in v:
+                fresh += 1
+                v['id'] = fresh
+        return ast
+
+    def module(self, source, contract, namespace):
+        lowered = self.synthetic_ids(self.lowered(source, contract))
+        kept = [b for b in walk(lowered) if b.get('nodeType') == 'InlineAssembly']
+        return kept, importer.render_module(lowered, 'Z.sol', contract, namespace, True)
+
+    def run_lean(self, name, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / f'{name}.lean'
+            script.write_text(text)
+            subprocess.run(['lake', 'env', 'lean', '--run', script], cwd=ROOT, check=True)
+
+    LABEL = """
+pragma solidity 0.8.35;
+contract Labels {
+    function touch(bytes memory b) internal pure returns (uint256) { return b.length; }
+    function labelHash(bytes memory label) public pure returns (bytes32 reserved, bytes32 full, uint256 header) {
+        bytes memory withoutSpaces = new bytes(label.length);
+        uint256 withoutSpacesLength;
+        for (uint256 i; i < label.length; i++) {
+            uint8 character = uint8(label[i]);
+            require(character >= 0x20 && character <= 0x7e, 'printable');
+            if (character >= 65 && character <= 90) label[i] = bytes1(character + 32);
+            if (character != 0x20) withoutSpaces[withoutSpacesLength++] = label[i];
+        }
+        BEFORE
+        assembly ('memory-safe') {
+            mstore(withoutSpaces, withoutSpacesLength)
+        }
+        return (keccak256(withoutSpaces), keccak256(label), withoutSpaces.length);
+    }
+}
+"""
+
+    def test_label_length_header_truncation_with_inert_calls(self):
+        # ZoltarQuestionData._validatedOutcomeLabelHash: conversions and
+        # `require` between the allocation and the header write cannot reach
+        # the fresh buffer, so the exact compaction applies.
+        kept, model = self.module(self.LABEL.replace('BEFORE', ''), 'Labels', 'SolidCore.Solidity.ZoltarLabels')
+        self.assertEqual(kept, [])
+        self.run_lean('ZoltarLabels', 'import SolidCore.Solidity.Checked\n' + model + """
+open SolidCore.Solidity
+set_option maxRecDepth 65536
+set_option maxHeartbeats 20000000
+def check (input lowered compact : List Nat) : IO Unit := do
+  let c ← match TypeCheck.CheckedInput.contract ZoltarLabels.importedSourceUnit "Labels" with
+    | .ok c => pure c
+    | .error e => throw (IO.userError (reprStr e))
+  match TypeCheck.CheckedContract.call 30000 c (.name "labelHash") Source.State.empty [.bytes input] with
+  | .ok (.returned _ [.word reserved, .word full, .word header]) =>
+    unless header == compact.length do throw (IO.userError s!"length header {header}")
+    unless reserved == Source.keccakWord compact do throw (IO.userError "hash of the truncated buffer")
+    unless full == Source.keccakWord lowered do throw (IO.userError "hash of the lowered label")
+  | .ok (.reverted _ err) => throw (IO.userError s!"reverted {reprStr err}")
+  | _ => throw (IO.userError "unexpected outcome")
+def main : IO Unit := do
+  check [0x41, 0x62, 0x20, 0x43] [0x61, 0x62, 0x20, 0x63] [0x61, 0x62, 0x63]
+  check [0x58, 0x59] [0x78, 0x79] [0x78, 0x79]
+  check [] [] []
+  check [0x20, 0x20, 0x41] [0x20, 0x20, 0x61] [0x61]
+""")
+        # An alias or a call that receives the buffer keeps the original rejection.
+        for before in ('bytes memory shadow = withoutSpaces;', 'touch(withoutSpaces);'):
+            with self.subTest(before=before), self.assertRaisesRegex(
+                Unsupported, r'assembly outer binding withoutSpaces \(bytes\)'
+            ):
+                self.lowered(self.LABEL.replace('BEFORE', before), 'Labels')
+
+    PAGE = """
+pragma solidity 0.8.35;
+contract Pages {
+    struct Leaf { uint256 id; uint256 amount; }
+    function page(uint256[] memory ids, uint256 limit) public pure returns (Leaf[] memory leaves) {
+        leaves = new Leaf[](limit);
+        uint256 writeIndex = 0;
+        for (uint256 i = 0; i < ids.length && i < limit; i++) {
+            if (ids[i] % 2 == 1) {
+                leaves[writeIndex] = Leaf({id: ids[i], amount: ids[i] * 10});
+                writeIndex += 1;
+            }
+        }
+        EXTRA
+        assembly ('memory-safe') {
+            mstore(leaves, writeIndex)
+        }
+    }
+}
+"""
+
+    def test_struct_array_truncation_by_guarded_counter(self):
+        # EscalationGameCarry.getCarryLeafPageByOutcome: each `count += 1`
+        # directly follows an in-bounds write at `count`, so count <= capacity.
+        kept, model = self.module(self.PAGE.replace('EXTRA', ''), 'Pages', 'SolidCore.Solidity.ZoltarPages')
+        self.assertEqual(kept, [])
+        self.run_lean('ZoltarPages', 'import SolidCore.Solidity.Checked\n' + model + """
+open SolidCore.Solidity
+set_option maxRecDepth 65536
+set_option maxHeartbeats 20000000
+def main : IO Unit := do
+  let c ← match TypeCheck.CheckedInput.contract ZoltarPages.importedSourceUnit "Pages" with
+    | .ok c => pure c
+    | .error e => throw (IO.userError (reprStr e))
+  for (ids, limit, expected) in [([1, 2, 3, 5], 4, [1, 3, 5]), ([2, 4], 3, []), ([7, 9], 2, [7, 9]), ([1, 3, 5], 2, [1, 3]), ([1, 3, 5], 0, [])] do
+    match TypeCheck.CheckedContract.call 30000 c (.name "page") Source.State.empty
+        [.dynamicArray (ids.map .word), .word limit] with
+    | .ok (.returned _ [.dynamicArray leaves]) =>
+      let decoded := leaves.filterMap fun
+        | .tuple [.word id, .word amount] => if amount == id * 10 then some id else none
+        | _ => none
+      unless decoded == expected && leaves.length == expected.length do
+        throw (IO.userError s!"page {ids} {limit}: {decoded}")
+    | .ok (.reverted _ err) => throw (IO.userError s!"reverted {reprStr err}")
+    | _ => throw (IO.userError "unexpected outcome")
+""")
+        # Other uses of the array or the counter keep the original rejection.
+        for extra in ('writeIndex += 1;', 'leaves[0] = Leaf({id: 1, amount: 1});', 'Leaf[] memory shadow = leaves;'):
+            with self.subTest(extra=extra), self.assertRaisesRegex(Unsupported, r'assembly outer binding leaves'):
+                self.lowered(self.PAGE.replace('EXTRA', extra), 'Pages')
+
+    DEPLOY = """
+pragma solidity 0.8.35;
+contract Deployer {
+    function deploy(bytes memory initCode) public returns (address deployed) {
+        assembly ('memory-safe') {
+            deployed := create(0, add(initCode, 0x20), mload(initCode))
+        }
+        _touch();
+        _check(deployed);
+    }
+    function _touch() private pure {}
+    function _check(address deployed) private pure { _requireDeployed(deployed); }
+    function _requireDeployed(address deployed) private pure {
+        if (deployed != address(0)) return;
+        assembly ('memory-safe') {
+            let size := returndatasize()
+            if gt(size, 0) {
+                let data := mload(0x40)
+                returndatacopy(data, 0, size)
+                revert(data, SIZE)
+            }
+        }
+        revert('Contract deployment failed');
+    }
+}
+"""
+
+    def test_returndata_bubble_survives_internal_helpers(self):
+        # CreationCodeStorage._requireDeployed reads the returndata of a CREATE
+        # made by its caller; the block stays native and internal calls keep it.
+        kept, model = self.module(self.DEPLOY.replace('SIZE', 'size'), 'Deployer', 'SolidCore.Solidity.ZoltarDeployer')
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]['externalReferences'], [])
+        self.assertIn('.returndataCopy (.read (.local "data")) (.literal 0) (.read (.local "size"))', model)
+        self.run_lean('ZoltarDeployer', 'import SolidCore.Solidity.Checked\n' + model + """
+open SolidCore.Solidity
+set_option maxRecDepth 65536
+set_option maxHeartbeats 20000000
+def main : IO Unit := do
+  let c ← match TypeCheck.CheckedInput.contract ZoltarDeployer.importedSourceUnit "Deployer" with
+    | .ok c => pure c
+    | .error e => throw (IO.userError (reprStr e))
+  let initCode : List Source.Byte := [0x60, 0x00, 0x60, 0x00]
+  for (success, output) in [(true, []), (false, [0xde, 0xad, 0xbe, 0xef]), (false, [])] do
+    let responder := Source.responderOfResults [] [
+      { contractName := "#yul.create", constructorArgs := initCode, value := 0, salt? := none,
+        success, address := if success then 0xbeef else 0, output }]
+    let some tree := Source.ABI.Contract.callWithSelfDispatch 30000 c.core (.name "deploy")
+        Source.State.empty [.bytes initCode]
+      | throw (IO.userError "missing method")
+    match success, output, Source.SolI.runWith responder tree with
+    | true, _, .ok (.returned _ [.word 0xbeef]) => pure ()
+    | false, [], .ok (.reverted _ (.error "Contract deployment failed")) => pure ()
+    | false, _ :: _, .ok (.reverted _ (.raw bytes)) =>
+      unless bytes == output do throw (IO.userError "returndata changed across internal helpers")
+    | _, _, .ok (.reverted _ err) => throw (IO.userError s!"unexpected revert {reprStr err}")
+    | _, _, .ok (.returned _ values) => throw (IO.userError s!"unexpected return of {values.length} values")
+    | _, _, _ => throw (IO.userError "unexpected outcome")
+""")
+        # A near miss keeps the original rejection.
+        with self.assertRaisesRegex(Unsupported, r'assembly builtin returndatasize'):
+            self.lowered(self.DEPLOY.replace('SIZE', '1'), 'Deployer')
+
+    OPTIONAL = """
+pragma solidity 0.8.35;
+interface IERC20 { function transfer(address to, uint256 value) external returns (bool); }
+contract Optional {
+    // A storage array leaves the frame's scratch word unproven for the source
+    // rewrites, as in Zoltar's token-holding contracts.
+    uint256[] private history;
+    error SafeERC20FailedOperation(address token);
+    function send(IERC20 token) public {
+        _callOptionalReturn(token, abi.encodeCall(token.transfer, (address(7), 9)));
+        _callOptionalReturn(token, abi.encodeCall(token.transfer, (address(7), 10)));
+    }
+    function _callOptionalReturn(IERC20 token, bytes memory data) private {
+        uint256 returnSize;
+        uint256 returnValue;
+        assembly ('memory-safe') {
+            let success := call(gas(), token, 0, add(data, 0x20), mload(data), 0, 0x20)
+            if iszero(success) {
+                let ptr := mload(0x40)
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
+            }
+            returnSize := returndatasize()
+            returnValue := mload(OFFSET)
+        }
+        if (returnSize == 0 ? address(token).code.length == 0 : returnValue != 1) {
+            revert SafeERC20FailedOperation(address(token));
+        }
+    }
+}
+"""
+
+    def test_optional_return_call_reads_partly_overwritten_scratch(self):
+        # OpenZeppelin SafeERC20._callOptionalReturn: CALL writes only the
+        # returned bytes over the scratch word that `mload(0)` then reads.
+        result = compile_solc(compiler, {'Z.sol': self.OPTIONAL.replace('OFFSET', '0')},
+                              {'*': {'': ['ast'], 'IERC20': ['evm.methodIdentifiers']}})
+        selector = list(bytes.fromhex(
+            result['contracts']['Z.sol']['IERC20']['evm']['methodIdentifiers']['transfer(address,uint256)']))
+        kept, model = self.module(self.OPTIONAL.replace('OFFSET', '0'), 'Optional', 'SolidCore.Solidity.ZoltarOptional')
+        self.assertEqual(len(kept), 1)
+        self.run_lean('ZoltarOptional', 'import SolidCore.Solidity.Checked\n' + model + """
+open SolidCore.Solidity
+set_option maxRecDepth 65536
+set_option maxHeartbeats 20000000
+def main : IO Unit := do
+  let c ← match TypeCheck.CheckedInput.contract ZoltarOptional.importedSourceUnit "Optional" with
+    | .ok c => pure c
+    | .error e => throw (IO.userError (reprStr e))
+  let transfer (value : Nat) := """ + str(selector) + """ ++ Source.wordToBytesBE 32 7 ++ Source.wordToBytesBE 32 value
+  -- The first call returns the word 1, which stays in the scratch word; the
+  -- second call overwrites only the bytes it returns.
+  let one := Source.wordToBytesBE 32 1
+  let cases : List (Bool × List Source.Byte × List Source.Byte × String) := [
+    (true, one, one, "ok"),
+    (true, one, Source.wordToBytesBE 32 0, "failed"),
+    -- Thirty-one returned zero bytes keep the previous word's last byte: 1.
+    (true, one, List.replicate 31 0, "ok"),
+    -- One returned 0x01 byte over the previous word: 0x01 00..00 01, not 1.
+    (true, one, [1], "failed"),
+    (false, [0xab, 0xcd], one, "bubble")]
+  for (success, first, second, expect) in cases do
+    let responder := Source.responderOfResults [
+      {kind := .call, target := 0xbeef, calldata := transfer 9, success, output := first},
+      {kind := .call, target := 0xbeef, calldata := transfer 10, success := true, output := second}] []
+    let some tree := Source.ABI.Contract.callWithSelfDispatch 30000 c.core (.name "send")
+        Source.State.empty [.word 0xbeef]
+      | throw (IO.userError "missing method")
+    match expect, Source.SolI.runWith responder tree with
+    | "ok", .ok (.returned _ []) => pure ()
+    | "failed", .ok (.reverted _ (.custom "SafeERC20FailedOperation" [.word 0xbeef])) => pure ()
+    | "bubble", .ok (.reverted _ (.raw bytes)) =>
+      unless bytes == first do throw (IO.userError "call failure data changed")
+    | _, .ok (.reverted _ err) =>
+      throw (IO.userError s!"{expect} after {second.length} bytes: unexpected revert {reprStr err}")
+    | _, .ok (.returned _ _) => throw (IO.userError s!"{expect} after {second.length} bytes: unexpected success")
+    | _, _ => throw (IO.userError s!"{expect} after {second.length} bytes: unexpected outcome")
+""")
+        # A near miss keeps the original rejection.
+        with self.assertRaisesRegex(Unsupported, r'scratch word depends on memory before the assembly block'):
+            self.lowered(self.OPTIONAL.replace('OFFSET', '1'), 'Optional')
+
+    def test_two_selector_guarded_fallback(self):
+        # EscalationGame's fallback gates two selectors.
+        source = """
+pragma solidity 0.8.35;
+contract Gate {
+    address immutable delegate_;
+    constructor(address d) { delegate_ = d; }
+    fallback() external {
+        address delegateAddress = delegate_;
+        uint256 first = 0x11111111;
+        uint256 second = 0x22222222;
+        assembly ('memory-safe') {
+            let selector := shr(224, calldataload(0))
+            if iszero(or(eq(selector, first), eq(selector, SECOND))) {
+                revert(0, 0)
+            }
+            let pointer := mload(0x40)
+            calldatacopy(pointer, 0, calldatasize())
+            if iszero(delegatecall(gas(), delegateAddress, pointer, calldatasize(), 0, 0)) {
+                returndatacopy(pointer, 0, returndatasize())
+                revert(pointer, returndatasize())
+            }
+            returndatacopy(pointer, 0, returndatasize())
+            return(pointer, returndatasize())
+        }
+    }
+}
+"""
+        lowered = self.lowered(source.replace('SECOND', 'second'), 'Gate')
+        self.assertFalse(any(b.get('nodeType') == 'InlineAssembly' for b in walk(lowered)))
+        fallback = next(f for f in walk(lowered) if f.get('kind') == 'fallback')
+        checks = [x for x in walk(fallback) if x.get('nodeType') == 'BinaryOperation' and x['operator'] == '==']
+        self.assertEqual(sorted(c['rightExpression']['name'] for c in checks), ['first', 'second'])
+        # Comparing the selector with itself is not a gate.
+        with self.assertRaises(Unsupported):
+            self.lowered(source.replace('SECOND', 'selector'), 'Gate')
+
+
 if __name__ == '__main__':
     compiler = sys.argv.pop(1) if len(sys.argv) > 1 else 'solc'
     unittest.main()

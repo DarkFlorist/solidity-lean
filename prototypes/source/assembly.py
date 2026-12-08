@@ -5,6 +5,7 @@ solc's analyzed source tree. It never reads IR or bytecode.
 """
 
 from copy import deepcopy
+from functools import reduce
 
 
 class Unsupported(ValueError):
@@ -1685,6 +1686,19 @@ def split_fresh_bytes(stmts):
         stmts[pos] = n('Block', statements=[copy_loop(a, None), copy_loop(b, ident(k))])
 
 
+def inert_call(node):
+    """A call that can neither alias nor mutate a local memory value it does not name."""
+    if node.get('kind') == 'typeConversion':
+        return True
+    callee = node.get('expression', {})
+    return (
+        node.get('kind') == 'functionCall'
+        and callee.get('nodeType') == 'Identifier'
+        and callee.get('name') in ('require', 'assert')
+        and callee.get('referencedDeclaration', 0) < 0
+    )
+
+
 def compact_fresh_bytes(stmts):
     """Lower a length write only when all uses establish a fresh, bounded prefix."""
     for i, asm in enumerate(stmts):
@@ -1745,8 +1759,8 @@ def compact_fresh_bytes(stmts):
         between = stmts[start + 1 : i]
         nodes = list(walk(between))
         if any(
-            x.get('nodeType')
-            in ('InlineAssembly', 'FunctionCall', 'FunctionCallOptions')
+            x.get('nodeType') in ('InlineAssembly', 'FunctionCallOptions')
+            or (x.get('nodeType') == 'FunctionCall' and not inert_call(x))
             for x in nodes
         ):
             continue
@@ -1850,6 +1864,176 @@ def compact_fresh_bytes(stmts):
                     ),
                 ),
                 set_value(ident(dest['name']), ident(tmp)),
+            ],
+        )
+
+
+def compact_fresh_array(stmts):
+    """Lower `mstore(arr, count)` after `arr = new T[](n)` filled by `arr[count] = v; count += 1`.
+
+    Each increment directly follows an in-bounds write at index `count`, so
+    `count <= n`. Between the allocation and the length write, `arr` and
+    `count` appear only in those writes and increments, so the allocation has
+    no other reference. The truncation is then a fresh copy of the first
+    `count` elements; memory elements are references, as in the EVM array.
+    """
+    for i, asm in enumerate(stmts):
+        if not isinstance(asm, dict) or asm.get('nodeType') != 'InlineAssembly':
+            continue
+        ops = asm['AST']['statements']
+        if (
+            len(ops) != 1
+            or ops[0]['nodeType'] != 'YulExpressionStatement'
+            or asm.get('flags', []) not in ([], ['memory-safe'])
+        ):
+            continue
+        value = ops[0]['expression']
+        expr = yul_expr(value)
+        if (
+            not isinstance(expr, tuple)
+            or len(expr) != 3
+            or expr[0] != 'mstore'
+            or not all(isinstance(x, str) for x in expr[1:])
+        ):
+            continue
+        refs = {r['src']: r for r in asm['externalReferences']}
+        if set(refs) != {a['src'] for a in value['arguments']} or any(
+            r['isSlot'] or r['isOffset'] or r.get('suffix') or r['valueSize'] != 1
+            for r in refs.values()
+        ):
+            continue
+        arr, count = [refs[arg['src']]['declaration'] for arg in value['arguments']]
+        alloc = counter = None
+        for j, stmt in enumerate(stmts[:i]):
+            if not isinstance(stmt, dict):
+                continue
+            if stmt.get('nodeType') == 'ExpressionStatement':
+                e = stmt['expression']
+                if (
+                    e.get('nodeType') == 'Assignment'
+                    and e['operator'] == '='
+                    and e['leftHandSide'].get('referencedDeclaration') == arr
+                    and e['rightHandSide'].get('nodeType') == 'FunctionCall'
+                    and e['rightHandSide']['expression'].get('nodeType') == 'NewExpression'
+                ):
+                    alloc = j, e['rightHandSide']['expression']['typeName']
+            if stmt.get('nodeType') == 'VariableDeclarationStatement':
+                ds = stmt.get('declarations', [])
+                init = stmt.get('initialValue')
+                if (
+                    len(ds) == 1
+                    and ds[0]
+                    and ds[0].get('id') == count
+                    and ds[0].get('typeDescriptions', {}).get('typeString') == 'uint256'
+                    and (init is None or (init.get('kind') == 'number' and int(init['value'], 0) == 0))
+                ):
+                    counter = j, ds[0]
+        if alloc is None or counter is None or not alloc[0] < counter[0]:
+            continue
+        start, type_name = alloc
+        counter_pos, counter_decl = counter
+        if type_name.get('nodeType') != 'ArrayTypeName' or type_name.get('length'):
+            continue
+        between = stmts[start + 1 : i]
+        nodes = list(walk(between))
+        if any(x.get('nodeType') in ('InlineAssembly', 'FunctionCallOptions') for x in nodes):
+            continue
+        name = value['arguments'][0]['name']
+        permitted = set()
+
+        def is_write(stmt):
+            if not isinstance(stmt, dict) or stmt.get('nodeType') != 'ExpressionStatement':
+                return None
+            e = stmt['expression']
+            lhs = e.get('leftHandSide', {})
+            if (
+                e.get('nodeType') == 'Assignment'
+                and e['operator'] == '='
+                and lhs.get('nodeType') == 'IndexAccess'
+                and lhs['baseExpression'].get('nodeType') == 'Identifier'
+                and lhs['baseExpression'].get('referencedDeclaration') == arr
+                and lhs['indexExpression'].get('nodeType') == 'Identifier'
+                and lhs['indexExpression'].get('referencedDeclaration') == count
+            ):
+                return lhs
+            return None
+
+        def is_increment(stmt):
+            if not isinstance(stmt, dict) or stmt.get('nodeType') != 'ExpressionStatement':
+                return None
+            e = stmt['expression']
+            rhs = e.get('rightHandSide', {})
+            if (
+                e.get('nodeType') == 'Assignment'
+                and e['operator'] == '+='
+                and e['leftHandSide'].get('nodeType') == 'Identifier'
+                and e['leftHandSide'].get('referencedDeclaration') == count
+                and rhs.get('kind') == 'number'
+                and int(rhs['value'], 0) == 1
+            ):
+                return e['leftHandSide']
+            return None
+
+        valid = True
+        for block in [between, *(x['statements'] for x in nodes if x.get('nodeType') == 'Block')]:
+            for k, stmt in enumerate(block):
+                lhs = is_write(stmt)
+                if lhs is not None:
+                    permitted.update([id(lhs['baseExpression']), id(lhs['indexExpression'])])
+                bump = is_increment(stmt)
+                if bump is not None:
+                    if k == 0 or is_write(block[k - 1]) is None:
+                        valid = False
+                    permitted.add(id(bump))
+        uses = {
+            id(x)
+            for x in nodes
+            if x.get('referencedDeclaration') in (arr, count) and x is not counter_decl
+        }
+        if not valid or uses != permitted or not permitted:
+            continue
+        tmp = '#compact_array'
+        index = '#compact_index'
+        fresh = n(
+            'VariableDeclaration',
+            name=tmp,
+            typeName=deepcopy(type_name),
+            storageLocation='memory',
+        )
+
+        def at(base):
+            return n('IndexAccess', baseExpression=ident(base), indexExpression=ident(index))
+
+        def set_value(lhs, rhs):
+            return n(
+                'ExpressionStatement',
+                expression=n('Assignment', operator='=', leftHandSide=lhs, rightHandSide=rhs),
+            )
+
+        stmts[i] = n(
+            'Block',
+            statements=[
+                n(
+                    'VariableDeclarationStatement',
+                    declarations=[fresh],
+                    initialValue=call(
+                        n('NewExpression', typeName=deepcopy(type_name)),
+                        ident(counter_decl['name']),
+                    ),
+                ),
+                n('VariableDeclarationStatement', declarations=[variable(index)], initialValue=lit(0)),
+                n(
+                    'WhileStatement',
+                    condition=binary('<', ident(index), ident(counter_decl['name'])),
+                    body=n(
+                        'Block',
+                        statements=[
+                            set_value(at(tmp), at(name)),
+                            set_value(ident(index), binary('+', ident(index), lit(1))),
+                        ],
+                    ),
+                ),
+                set_value(ident(name), ident(tmp)),
             ],
         )
 
@@ -2186,18 +2370,21 @@ def guarded_delegate_fallback(fn, declarations):
                 return yul_expr(stmt['expression'])
         return None
 
+    def gate(cond):
+        """Selector comparisons joined by `or`, left to right."""
+        match cond:
+            case ('eq', s, k):
+                return [(s, k)]
+            case ('or', left, right):
+                rest = gate(left)
+                return rest + gate(right) if rest is not None and gate(right) is not None else None
+        return None
+
     ops = list(map(shape, block['AST']['statements']))
     match ops:
         case [
             ('let', sel, ('shr', 224, ('calldataload', 0))),
-            (
-                'if',
-                (
-                    'iszero',
-                    ('or', ('or', ('eq', s1, k1), ('eq', s2, k2)), ('eq', s3, k3)),
-                ),
-                (('revert', 0, 0),),
-            ),
+            ('if', ('iszero', allowed), (('revert', 0, 0),)),
             ('let', ptr, ('mload', 64)),
             ('calldatacopy', p1, 0, ('calldatasize',)),
             (
@@ -2214,7 +2401,8 @@ def guarded_delegate_fallback(fn, declarations):
             ('returndatacopy', p5, 0, ('returndatasize',)),
             ('return', p6, ('returndatasize',)),
         ]:
-            if (sel, sel, sel) != (s1, s2, s3) or (ptr,) * 6 != (
+            pairs = gate(allowed)
+            if not pairs or any(s != sel for s, _ in pairs) or (ptr,) * 6 != (
                 p1,
                 p2,
                 p3,
@@ -2225,10 +2413,11 @@ def guarded_delegate_fallback(fn, declarations):
                 return False
         case _:
             return False
-    names = (k1, k2, k3, target)
-    if any(not isinstance(n, str) for n in names) or len(set((*names, sel, ptr))) != 6:
+    keys = [k for _, k in pairs]
+    names = (*keys, target)
+    if any(not isinstance(n, str) for n in names) or len(set((*names, sel, ptr))) != len(names) + 2:
         return False
-    types = dict(zip(names, ('uint256', 'uint256', 'uint256', 'address')))
+    types = {**dict.fromkeys(keys, 'uint256'), target: 'address'}
     uses = {
         v['src']: v['name']
         for v in walk(block['AST'])
@@ -2268,7 +2457,7 @@ def guarded_delegate_fallback(fn, declarations):
         ),
         n('MemberAccess', expression=ident('msg'), memberName='sig'),
     )
-    checks = [binary('==', ident('#selector'), ident(k)) for k in (k1, k2, k3)]
+    checks = [binary('==', ident('#selector'), ident(k)) for k in keys]
     delegate = n('MemberAccess', expression=ident(target), memberName='delegatecall')
     invoke = call(
         n(
@@ -2289,7 +2478,7 @@ def guarded_delegate_fallback(fn, declarations):
             'ExpressionStatement',
             expression=call(
                 ident('require'),
-                binary('||', binary('||', checks[0], checks[1]), checks[2]),
+                reduce(lambda left, right: binary('||', left, right), checks),
             ),
         ),
         n(
@@ -2309,6 +2498,111 @@ def guarded_delegate_fallback(fn, declarations):
         n('Return', expression=ident('#ret')),
     ]
     return True
+
+
+def yul_shape(stmt):
+    """A Yul statement as nested tuples, or None outside the shapes used here."""
+    match stmt['nodeType']:
+        case 'YulVariableDeclaration' if len(stmt['variables']) == 1:
+            return ('let', stmt['variables'][0]['name'], yul_expr(stmt.get('value')))
+        case 'YulAssignment' if len(stmt['variableNames']) == 1:
+            return ('set', stmt['variableNames'][0]['name'], yul_expr(stmt['value']))
+        case 'YulIf':
+            return (
+                'if',
+                yul_expr(stmt['condition']),
+                tuple(map(yul_shape, stmt['body']['statements'])),
+            )
+        case 'YulExpressionStatement':
+            return yul_expr(stmt['expression'])
+    return None
+
+
+def native_exact(block, declarations):
+    """Blocks kept as native `Stmt.inlineYul`, because their meaning depends on
+    EVM frame state that no source rewrite can name:
+
+    * the return-data bubble of a helper called after a failed CREATE: it
+      reads the current frame's returndata, which internal calls preserve;
+    * OpenZeppelin's optional-return CALL, whose `mload(0)` sees the scratch
+      word only partly overwritten when the callee returns under 32 bytes.
+
+    The importer renders and validates them; the native runtime models
+    returndata and the scratch area byte for byte. Callers consult this only
+    after the source rewrites reject a block, so no rewritten block changes.
+    """
+    if block.get('flags') != ['memory-safe']:
+        return False
+    ops = list(map(yul_shape, block['AST']['statements']))
+    refs = block['externalReferences']
+    match ops:
+        case [
+            ('let', size, ('returndatasize',)),
+            ('if', ('gt', size2, 0), (
+                ('let', data, ('mload', 64)),
+                ('returndatacopy', data2, 0, size3),
+                ('revert', data3, size4),
+            )),
+        ]:
+            return (
+                not refs
+                and isinstance(size, str)
+                and isinstance(data, str)
+                and size != data
+                and size == size2 == size3 == size4
+                and data == data2 == data3
+            )
+        case [
+            ('let', ok, ('call', ('gas',), token, 0, ('add', payload, 32), ('mload', payload2), 0, 32)),
+            ('if', ('iszero', ok2), (
+                ('let', ptr, ('mload', 64)),
+                ('returndatacopy', ptr2, 0, ('returndatasize',)),
+                ('revert', ptr3, ('returndatasize',)),
+            )),
+            ('set', size, ('returndatasize',)),
+            ('set', word, ('mload', 0)),
+        ]:
+            locals_ = (ok, ptr)
+            bound = {token: 'token', payload: 'payload', size: 'word', word: 'word'}
+            if (
+                not all(isinstance(x, str) for x in (*locals_, *bound))
+                or len({ok, ptr, token, payload, size, word}) != 6
+                or (ok, payload, ptr, ptr) != (ok2, payload2, ptr2, ptr3)
+            ):
+                return False
+            names = {
+                v['src']: v['name']
+                for v in walk(block['AST'])
+                if v.get('nodeType') == 'YulIdentifier' and v['name'] in bound
+            }
+            names.update(
+                (v['src'], v['name'])
+                for stmt in block['AST']['statements']
+                if stmt['nodeType'] == 'YulAssignment'
+                for v in stmt['variableNames']
+            )
+            if {r['src'] for r in refs} != set(names):
+                return False
+            for r in refs:
+                decl = declarations.get(r['declaration'], {})
+                typ = decl.get('typeDescriptions', {}).get('typeString')
+                kind = bound[names[r['src']]]
+                if (
+                    r['valueSize'] != 1
+                    or r['isSlot']
+                    or r['isOffset']
+                    or r.get('suffix')
+                    or decl.get('stateVariable')
+                    or decl.get('name') != names[r['src']]
+                    or not (
+                        (kind == 'token' and (typ == 'address' or str(typ).startswith('contract ')))
+                        or (kind == 'payload' and typ == 'bytes' and decl.get('storageLocation') == 'memory')
+                        or (kind == 'word' and typ == 'uint256' and decl.get('storageLocation') == 'default')
+                    )
+                ):
+                    return False
+            return True
+    return False
 
 
 def lower_assembly(ast):
@@ -2373,6 +2667,7 @@ def lower_assembly(ast):
                 intrinsics.update(load_code_tails(node, decls))
                 split_fresh_bytes(node)
                 compact_fresh_bytes(node)
+                compact_fresh_array(node)
                 previous = {}
                 for child in node:
                     rewrite(child, unchecked, previous, fresh_array)
@@ -2388,14 +2683,21 @@ def lower_assembly(ast):
                         node.clear()
                         node.update(replacement)
                         return
-                    replacement, names = lower_block(
-                        node,
-                        decls,
-                        known_lengths or {},
-                        structs,
-                        fresh_array,
-                        node.get('id') in initialized_scratch,
-                    )
+                    try:
+                        replacement, names = lower_block(
+                            node,
+                            decls,
+                            known_lengths or {},
+                            structs,
+                            fresh_array,
+                            node.get('id') in initialized_scratch,
+                        )
+                    except Unsupported:
+                        # Only a block the rewrites reject may stay native,
+                        # and only in one of the exact shapes above.
+                        if native_exact(node, decls):
+                            return
+                        raise
                     intrinsics.update(names)
                     if unchecked and replacement['nodeType'] == 'UncheckedBlock':
                         replacement['nodeType'] = 'Block'
