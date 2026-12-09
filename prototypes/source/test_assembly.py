@@ -271,6 +271,142 @@ contract T {
                 lower_assembly(ast)
 
 
+    def test_clone_word_offset_from_library_constant(self):
+        source = """
+pragma solidity 0.8.35;
+library Clones {
+    uint256 internal constant FORWARDER_LENGTH = 45;
+    function word(uint256 index, uint256 count) internal view returns (uint256 value) {
+        require(index < count && address(this).code.length == FORWARDER_LENGTH + count * 32, 'Module requires a clone');
+        assembly ('memory-safe') {
+            extcodecopy(address(), 0, add(FORWARDER_LENGTH, mul(index, 32)), 32)
+            value := mload(0)
+        }
+    }
+    function raw(uint256 index) internal view returns (uint256 value) {
+        assembly ('memory-safe') {
+            extcodecopy(address(), 0, add(FORWARDER_LENGTH, mul(index, 32)), 32)
+            value := mload(0)
+        }
+    }
+}
+contract Probe {
+    function word(uint256 index, uint256 count) external view returns (uint256) { return Clones.word(index, count); }
+    function raw(uint256 index) external view returns (uint256) { return Clones.raw(index); }
+}
+"""
+
+        def analyze(text):
+            return compile_solc(compiler, {'P.sol': text}, {'*': {'': ['ast']}})[
+                'sources'
+            ]['P.sol']['ast']
+
+        for before, after in (
+            ('add(FORWARDER_LENGTH, mul(index, 32))', 'sub(FORWARDER_LENGTH, mul(index, 32))'),
+            ('add(FORWARDER_LENGTH, mul(index, 32))', 'add(FORWARDER_LENGTH, exp(index, 2))'),
+            ('FORWARDER_LENGTH = 45;', 'FORWARDER_LENGTH = 40 + 5;'),
+            ('uint256 internal constant FORWARDER_LENGTH', 'uint128 internal constant FORWARDER_LENGTH'),
+            ('value := mload(0)\n        }\n    }\n    function raw', 'value := mload(1)\n        }\n    }\n    function raw'),
+        ):
+            with self.subTest(before=before, after=after):
+                changed = source.replace(before, after, 1)
+                self.assertNotEqual(changed, source)
+                with self.assertRaises(Unsupported):
+                    lower_assembly(project(analyze(changed), 'Probe'))
+        model = importer.render_module(
+            lower_assembly(project(analyze(source), 'Probe')),
+            'P.sol', 'Probe', 'SolidCore.Solidity.CloneWordTest', True,
+        )
+        self.assertNotIn('InlineAssembly', model)
+        prefix = bytes(range(1, 46))
+        payloads = [bytes(64), bytes(range(64)), bytes([255]) * 64, bytes(63), bytes(96)]
+        word = lambda code, at: int.from_bytes((code + bytes(at + 32))[at:at + 32], 'big')
+        cases = []
+        for payload in payloads:
+            code = prefix + payload
+            for index in (0, 1, 2):
+                ok = index < 2 and len(code) == 45 + 2 * 32
+                expected = f'ok {word(code, 45 + 32 * index)}' if ok else 'error Module requires a clone'
+                cases.append(('word', code, [index, 2], expected))
+            # Yul wraps the offset modulo 2^256; past the end, EXTCODECOPY reads zeros.
+            for index in (0, 3, 2**251, 2**256 - 1):
+                at = (45 + 32 * index) % 2**256
+                cases.append(('raw', code, [index], f'ok {word(code, at) if at < len(code) else 0}'))
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / 'CloneWord.lean'
+            script.write_text(
+                'import SolidCore.Solidity.Checked\n'
+                + model
+                + """
+open SolidCore.Solidity
+def main : IO Unit := do
+  let c ← match TypeCheck.CheckedInput.contract CloneWordTest.importedSourceUnit "Probe" with
+    | .ok c => pure c
+    | .error e => throw (IO.userError (reprStr e))
+  for (method, code, args, expected) in (["""
+                + ',\n'.join(f'("{m}", {list(code)}, {args}, "{e}")' for m, code, args, e in cases)
+                + """] : List (String × List Nat × List Nat × String)) do
+    let ctx := {Source.Context.empty with self := 2, accountCodes := [(2,code)]}
+    let result := TypeCheck.CheckedContract.callFunctionWithContext 50000 c method ctx
+      Source.State.empty (args.map Source.Value.word)
+    let actual ← match result with
+      | .ok (.returned _ [.word w]) => pure ("ok " ++ toString w)
+      | .ok (.reverted _ (.error e)) => pure ("error " ++ e)
+      | r => throw (IO.userError (reprStr r))
+    unless actual == expected do throw (IO.userError s!"{method} {args}: {actual} vs {expected}")
+"""
+            )
+            subprocess.run(
+                ['lake', 'env', 'lean', '-DmaxRecDepth=16384', '--run', script],
+                cwd=ROOT, check=True,
+            )
+
+    def test_constructor_empty_revert_discards_writes(self):
+        source = """
+pragma solidity 0.8.35;
+contract Reverting {
+    uint256 public marker;
+    constructor() {
+        marker = 1;
+        assembly ('memory-safe') {
+            revert(0, 0)
+        }
+    }
+}
+"""
+
+        def analyze(text):
+            return compile_solc(compiler, {'R.sol': text}, {'*': {'': ['ast']}})[
+                'sources'
+            ]['R.sol']['ast']
+
+        for before, after in (('revert(0, 0)', 'revert(0, 1)'), ('revert(0, 0)', 'revert(1, 0)'),
+                              ('revert(0, 0)', 'revert(0, 0) revert(0, 0)')):
+            with self.subTest(after=after):
+                with self.assertRaises(Unsupported):
+                    lower_assembly(project(analyze(source.replace(before, after)), 'Reverting'))
+        target = lower_assembly(project(analyze(source), 'Reverting'))
+        self.assertFalse(any(x.get('nodeType') == 'InlineAssembly' for x in walk(target)))
+        model = importer.render_module(target, 'R.sol', 'Reverting', 'SolidCore.Solidity.EmptyRevertTest', True)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / 'EmptyRevert.lean'
+            script.write_text(
+                'import SolidCore.Solidity.Checked\n'
+                + model
+                + """
+open SolidCore.Solidity
+def main : IO Unit := do
+  let c ← match TypeCheck.CheckedInput.contract EmptyRevertTest.importedSourceUnit "Reverting" with
+    | .ok c => pure c
+    | .error e => throw (IO.userError (reprStr e))
+  match TypeCheck.CheckedContract.constructFrom 10000 c Source.State.empty 0 0 [] with
+  | .ok (.reverted _ .empty) => pure ()
+  | r => throw (IO.userError (reprStr r))
+"""
+            )
+            subprocess.run(['lake', 'env', 'lean', '--run', script], cwd=ROOT, check=True)
+
+
 class MemoryPatternTests(unittest.TestCase):
     def analyzed(self, body):
         source = 'pragma solidity 0.8.35; contract T { ' + body + ' }'
