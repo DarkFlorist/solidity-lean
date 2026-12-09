@@ -16095,7 +16095,12 @@ def SourceUnit.checkWithEvmVersion (evmVersion : EvmVersion)
     Except TypeError CheckedSourceUnit := do
   require (!SourceItems.hasUnresolvedImport source.items)
     (TypeError.unsupported "source import resolution")
-  let compiler := if source.analyzedSolc028 then SolidityVersion.withPatchDefault 0 8 28 else solidityCompilerVersion
+  require (!(source.analyzedSolc028 && source.analyzedSolc039))
+    (TypeError.unsupported "conflicting analyzed compiler profiles")
+  let compiler :=
+    if source.analyzedSolc028 then SolidityVersion.withPatchDefault 0 8 28
+    else if source.analyzedSolc039 then SolidityVersion.withPatchDefault 0 8 39
+    else solidityCompilerVersion
   SourceItems.checkPragmas source.items compiler
   let abiCoderV1 ← SourceItems.abiCoderV1? source.items
   let contracts := source.items.filterMap SourceItem.contract?
@@ -16215,7 +16220,10 @@ def SourceUnit.checkWithEvmVersion (evmVersion : EvmVersion)
 
 def SourceUnit.check (source : Solidity.SourceUnit) :
     Except TypeError CheckedSourceUnit :=
-  SourceUnit.checkWithEvmVersion (if source.analyzedSolc028 then .cancun else EvmVersion.default) source
+  SourceUnit.checkWithEvmVersion
+    (if source.analyzedSolc028 then .cancun
+     else if source.analyzedSolc039 then .osaka
+     else EvmVersion.default) source
 
 def sourceUnitAccepted? (source : Solidity.SourceUnit) : Bool :=
   Result.isOk (SourceUnit.check source)

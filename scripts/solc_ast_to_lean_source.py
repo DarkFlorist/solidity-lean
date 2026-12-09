@@ -696,6 +696,7 @@ open SolidCore.Solidity in
 
 def audit_direct_import(
     output: dict[str, Any], analyzed_solc_028: bool, *, check: bool = False,
+    analyzed_solc_039: bool = False,
 ) -> list[dict[str, Any]]:
     """Try rendering each declaration and its original AST dependencies."""
     graph = AnalyzedSourceGraph(output)
@@ -716,6 +717,7 @@ def audit_direct_import(
                     graph.for_contract(name, contract), name, contract,
                     "SolidCore.Solidity.DirectImportAudit", True,
                     analyzed_solc_028=analyzed_solc_028,
+                    analyzed_solc_039=analyzed_solc_039,
                 )
             except ImportError as exc:
                 row.update(stage="import", error=str(exc))
@@ -2546,7 +2548,7 @@ def source_item_from_node(node: dict[str, Any], contract_def_names: dict[int, st
     return None
 
 
-def render_module(ast: dict[str, Any], source_name: str, contract_name: str, namespace: str, body_only: bool, *, analyzed_solc_028: bool = False) -> str:
+def render_module(ast: dict[str, Any], source_name: str, contract_name: str, namespace: str, body_only: bool, *, analyzed_solc_028: bool = False, analyzed_solc_039: bool = False) -> str:
     global FUNCTION_PARAM_COUNT_BY_ID
     global FUNCTION_NAME_BY_ID
     global YUL_WORD_BINDINGS_BY_ID
@@ -2557,6 +2559,8 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
     global TYPE_PATHS_BY_ID
     global SOURCE_NAMESPACE_IDS
     global TOP_LEVEL_NAMES_BY_ID
+    if analyzed_solc_028 and analyzed_solc_039:
+        fail("one source cannot be analyzed by both solc 0.8.28 and solc 0.8.39")
     CONTRACT_NAMES_BY_ID = ast.contract_names if isinstance(ast, LinkedSourceUnit) else {}
     SOURCE_NAMESPACE_IDS = ast.source_namespace_ids if isinstance(ast, LinkedSourceUnit) else set()
     TOP_LEVEL_NAMES_BY_ID = (
@@ -2679,7 +2683,9 @@ def render_module(ast: dict[str, Any], source_name: str, contract_name: str, nam
             continue
         fail(f"unsupported SourceUnit child node {node.get('nodeType')!r}")
     lines.append("def importedSourceUnit : SourceUnit :=")
-    version_field = ", analyzedSolc028 := true" if analyzed_solc_028 else ""
+    version_field = (", analyzedSolc028 := true" if analyzed_solc_028 else "") + (
+        ", analyzedSolc039 := true" if analyzed_solc_039 else ""
+    )
     lines.append("  { items := " + lean_list(source_items) + version_field + " }")
     lines.append("")
     lines.append("def importedContractAccepted : Bool :=")
@@ -2711,7 +2717,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run Lean for declarations rendered by --audit-direct-import",
     )
-    parser.add_argument("--analyzed-solc-028", action="store_true")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--analyzed-solc-028", action="store_true")
+    profile.add_argument("--analyzed-solc-039", action="store_true")
     parser.add_argument(
         "--namespace",
         default="SolidCore.Solidity.SolcAstImport.Generated",
@@ -2746,6 +2754,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output = read_standard_json_output(source)
             print(json.dumps(audit_direct_import(
                 output, args.analyzed_solc_028, check=args.check_direct_import,
+                analyzed_solc_039=args.analyzed_solc_039,
             ), indent=2))
             return 0
         if args.source_unit is not None:
@@ -2769,6 +2778,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.namespace,
                 args.body_only,
                 analyzed_solc_028=args.analyzed_solc_028,
+                analyzed_solc_039=args.analyzed_solc_039,
             ),
             end="",
         )
