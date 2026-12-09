@@ -13108,6 +13108,22 @@ def CheckEnv.modifierDeclaringPrivateStateVars (env : CheckEnv)
           | _ => none)).filter
         (fun decl => !StateVarDecl.visibleToDerived decl)
 
+/-- The functions a modifier body may call: those of the contract that DECLARES the
+    modifier and of its own C3 linearization. solc resolves a modifier body in its
+    declaring contract's scope (which includes that contract's private functions); a
+    same-named function of an unrelated contract in the source unit is not in scope
+    and must not make the body's call ambiguous or unresolvable. -/
+def CheckEnv.functionSigsForModifierBody (env : CheckEnv) (name : Name) :
+    List FunctionSig :=
+  match env.modifierDeclaringContract? name with
+  | none => env.types.functionSigsForModifierBodies
+  | some declaring =>
+      let order :=
+        (Solidity.Executable.ContractDecl.dispatchOrder?
+            (env.types.contractDecls.map Prod.snd) declaring).getD [declaring]
+      contractEntriesFunctionSigsForModifierBodies
+        (order.map (fun decl => (TypeContext.pathOfName decl.name, decl)))
+
 def ModifierInvocation.checkBodyForCaller (env : CheckEnv)
     (invocation : Solidity.ModifierInvocation) :
     Except TypeError Unit := do
@@ -13137,7 +13153,7 @@ def ModifierInvocation.checkBodyForCaller (env : CheckEnv)
               let modifierEnv :=
                 { env.enterModifier with
                   functions :=
-                    env.types.functionSigsForModifierBodies ++
+                    env.functionSigsForModifierBody name ++
                       env.functions
                   vars := locals.map (fun entry => (entry.1, entry.2.1)) ++
                     StateVarDecls.namedTypes declaringPrivates ++
@@ -16095,7 +16111,12 @@ def SourceUnit.checkWithEvmVersion (evmVersion : EvmVersion)
     Except TypeError CheckedSourceUnit := do
   require (!SourceItems.hasUnresolvedImport source.items)
     (TypeError.unsupported "source import resolution")
-  let compiler := if source.analyzedSolc028 then SolidityVersion.withPatchDefault 0 8 28 else solidityCompilerVersion
+  require (!(source.analyzedSolc028 && source.analyzedSolc039))
+    (TypeError.unsupported "conflicting analyzed compiler profiles")
+  let compiler :=
+    if source.analyzedSolc028 then SolidityVersion.withPatchDefault 0 8 28
+    else if source.analyzedSolc039 then SolidityVersion.withPatchDefault 0 8 39
+    else solidityCompilerVersion
   SourceItems.checkPragmas source.items compiler
   let abiCoderV1 ← SourceItems.abiCoderV1? source.items
   let contracts := source.items.filterMap SourceItem.contract?
@@ -16215,7 +16236,10 @@ def SourceUnit.checkWithEvmVersion (evmVersion : EvmVersion)
 
 def SourceUnit.check (source : Solidity.SourceUnit) :
     Except TypeError CheckedSourceUnit :=
-  SourceUnit.checkWithEvmVersion (if source.analyzedSolc028 then .cancun else EvmVersion.default) source
+  SourceUnit.checkWithEvmVersion
+    (if source.analyzedSolc028 then .cancun
+     else if source.analyzedSolc039 then .osaka
+     else EvmVersion.default) source
 
 def sourceUnitAccepted? (source : Solidity.SourceUnit) : Bool :=
   Result.isOk (SourceUnit.check source)

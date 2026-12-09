@@ -49,6 +49,10 @@ formal model — and its fix lands here, in public, with a regression witness.
 Prerequisites: [elan](https://github.com/leanprover/elan) (Lean toolchain is
 pinned by `lean-toolchain`), pinned **solc 0.8.35**
 (`solc-select install 0.8.35`), and **Foundry** (`foundryup`) for the EVM side.
+Sources analyzed by solc 0.8.39 (EVM `osaka`) or 0.8.28 (EVM `cancun`) are
+checked against that compiler's pragma rules by setting `analyzedSolc039` or
+`analyzedSolc028` on the `SourceUnit` (importer flags `--analyzed-solc-039` and
+`--analyzed-solc-028`). The differential corpus is validated with 0.8.35.
 
 ```sh
 lake build                      # full build: semantics + proofs + all witnesses
