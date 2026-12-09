@@ -341,14 +341,40 @@ def conditional_initializer(stmt):
 
 
 def decode_contract_upcast(stmt, units):
-    """Decode the actual external return and convert its address to its declared ancestor."""
-    dest = stmt['declarations']
-    value = stmt.get('initialValue') or {}
+    """Decode the actual external return and convert its address to its declared ancestor.
+
+    Handles `Y y = call();` and `y = call();` where the external call returns a
+    contract type X that solc linearizes with Y as a strict ancestor."""
+    if stmt.get('nodeType') == 'VariableDeclarationStatement':
+        dest = stmt['declarations']
+        if len(dest) != 1 or not dest[0]:
+            return None
+        value = stmt.get('initialValue') or {}
+        declared_id = (dest[0].get('typeName') or {}).get('referencedDeclaration')
+        declared_type = lambda: dest[0]['typeDescriptions']['typeIdentifier']
+        replace = lambda converted: stmt.__setitem__('initialValue', converted)
+    else:
+        assign = stmt.get('expression') or {}
+        target_ref = (assign.get('leftHandSide') or {})
+        if (
+            stmt.get('nodeType') != 'ExpressionStatement'
+            or assign.get('nodeType') != 'Assignment'
+            or assign.get('operator') != '='
+            or target_ref.get('nodeType') != 'Identifier'
+        ):
+            return None
+        # Parameters and locals are not in `units`; the target's type names the contract.
+        target_contract = re.fullmatch(
+            r't_contract\$_.*_\$(\d+)', target_ref.get('typeDescriptions', {}).get('typeIdentifier', ''))
+        if not target_contract:
+            return None
+        declared_id = int(target_contract[1])
+        declared_type = lambda: target_ref['typeDescriptions']['typeIdentifier']
+        value = assign.get('rightHandSide') or {}
+        replace = lambda converted: assign.__setitem__('rightHandSide', converted)
     method = value.get('expression', {})
     if (
-        len(dest) != 1
-        or not dest[0]
-        or value.get('kind') != 'functionCall'
+        value.get('kind') != 'functionCall'
         or not method.get('typeDescriptions', {})
         .get('typeIdentifier', '')
         .startswith('t_function_external')
@@ -357,9 +383,7 @@ def decode_contract_upcast(stmt, units):
     result_type = value.get('typeDescriptions', {}).get('typeIdentifier', '')
     ref = re.fullmatch(r't_contract\$_.*_\$(\d+)', result_type)
     actual = units.get(int(ref[1]), {}) if ref else {}
-    expected = units.get(
-        (dest[0].get('typeName') or {}).get('referencedDeclaration'), {}
-    )
+    expected = units.get(declared_id, {})
     if (
         expected.get('nodeType') != 'ContractDefinition'
         or actual.get('id') == expected['id']
@@ -393,11 +417,11 @@ def decode_contract_upcast(stmt, units):
         referencedDeclaration=expected['id'],
         typeDescriptions={
             'typeIdentifier': 't_type$_'
-            + dest[0]['typeDescriptions']['typeIdentifier']
+            + declared_type()
             + '_$'
         },
     )
-    stmt['initialValue'] = call(target, payable)
+    replace(call(target, payable))
     return n('VariableDeclarationStatement', declarations=[local], initialValue=value)
 
 
@@ -452,6 +476,10 @@ def bind_nested_word_calls(stmts, units):
                     rewritten.extend(reads)
                     stmt['initialValue'] = reference
             rewritten.extend(sequence_call_inputs(outer, units))
+            binding = decode_contract_upcast(stmt, units)
+            if binding:
+                rewritten.append(binding)
+        elif stmt.get('nodeType') == 'ExpressionStatement':
             binding = decode_contract_upcast(stmt, units)
             if binding:
                 rewritten.append(binding)

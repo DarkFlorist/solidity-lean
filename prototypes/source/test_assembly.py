@@ -540,6 +540,63 @@ function f(uint n) public pure returns(bytes memory){
 
 
 class ProjectTests(unittest.TestCase):
+    def check_models(self, cases, expectations):
+        """Render each (namespace, source, contract) and evaluate its checked acceptance in Lean."""
+        modules, evals = [], []
+        for namespace, source, contract, mutate in cases:
+            ast = compile_solc(compiler, {'P.sol': source}, {'*': {'': ['ast']}})['sources']['P.sol']['ast']
+            model = importer.render_module(
+                lower_assembly(project(ast, contract)), 'P.sol', contract,
+                f'SolidCore.Solidity.{namespace}', True)
+            modules.append(mutate(model))
+            evals.append(f'#guard (match TypeCheck.CheckedInput.contract {namespace}.importedSourceUnit '
+                         f'"{contract}" with | .ok _ => "ok" | .error e => reprStr e) == {expectations[namespace]}')
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / 'Scope.lean'
+            script.write_text('import SolidCore.Solidity.Checked\n' + '\n'.join(modules)
+                              + '\nopen SolidCore.Solidity\n' + '\n'.join(evals) + '\n')
+            subprocess.run(['lake', 'env', 'lean', script], cwd=ROOT, check=True)
+
+    def test_modifier_body_resolves_in_declaring_contract_scope(self):
+        unrelated = "contract A { function pool() public view returns (uint) { return 1; } } "
+        body = ("contract T { A a; function pool() public view returns (address) { return address(1); } "
+                "modifier only() { require(msg.sender == pool(), 'x'); _; } "
+                "function f() external only {} function g() external only {} }")
+        private = ("contract B { function p() private pure returns (bool) { return true; } "
+                   "modifier m() { require(p()); _; } } contract T is B { function f() external m {} }")
+        same = lambda model: model
+        # Only A declares `pool` after renaming T's own function: out of the body's scope.
+        hidden = lambda model: model.replace('name := some "pool",\n    visibility := some Visibility.public_,\n'
+                                             '    mutability := StateMutability.view,\n    params := [],\n'
+                                             '    returns := [{ name := none, ty := Ty.address false',
+                                             'name := some "poolRenamed",\n    visibility := some Visibility.public_,\n'
+                                             '    mutability := StateMutability.view,\n    params := [],\n'
+                                             '    returns := [{ name := none, ty := Ty.address false', 1)
+        sample = 'pragma solidity 0.8.35; ' + unrelated + body
+        rendered = importer.render_module(
+            lower_assembly(project(compile_solc(compiler, {'P.sol': sample}, {'*': {'': ['ast']}})['sources']['P.sol']['ast'], 'T')),
+            'P.sol', 'T', 'X', True)
+        self.assertNotEqual(hidden(rendered), rendered)
+        self.check_models([
+            ('ScopeUnrelated', sample, 'T', same),
+            ('ScopePrivate', 'pragma solidity 0.8.35; ' + private, 'T', same),
+            ('ScopeHidden', sample, 'T', hidden),
+        ], {'ScopeUnrelated': '"ok"', 'ScopePrivate': '"ok"',
+            'ScopeHidden': '"SolidCore.Solidity.TypeCheck.TypeError.unknownFunction \\"pool\\""'})
+
+    def test_external_contract_result_assigned_to_ancestor_type(self):
+        source = """
+pragma solidity 0.8.35;
+interface I { function f() external view returns (uint); }
+contract C is I { function f() external pure returns (uint) { return 7; } }
+interface F { function get() external view returns (C); }
+contract T {
+    function assigned(F src) external view returns (I out) { out = src.get(); }
+    function declared(F src) external view returns (uint) { I i = src.get(); return i.f(); }
+}
+"""
+        self.check_models([('UpcastAssign', source, 'T', lambda model: model)], {'UpcastAssign': '"ok"'})
+
     def test_internal_call_captures_effectful_argument_with_stable_sibling(self):
         source = """
 pragma solidity 0.8.35;
