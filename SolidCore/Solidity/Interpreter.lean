@@ -2390,7 +2390,7 @@ def evmLogEntryToShared (e : EvmYul.LogEntry) :
     data := byteArrayToBytes e.data }
 
 def addressSetOfWords (words : List Word) :
-    Batteries.RBSet EvmCompiler.Simulation.OpenAddress compare :=
+    RBTree.RBSet EvmCompiler.Simulation.OpenAddress compare :=
   words.foldl (fun acc w => acc.insert (wordToAddress w)) default
 
 /-- Canonical log series: the adopted prefix (whatever the last answered

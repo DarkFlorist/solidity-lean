@@ -9968,7 +9968,7 @@ def Stmt.anfPreprocess (structEnv : StructEnv) (internalFuel : Nat)
         match normalized? with
         | some stmt2 => stmt2
         | none => stmt1
-termination_by fuel _ => fuel
+termination_by structural fuel _ => fuel
 
 def defaultAnfPreprocessFuel : Nat := 1024
 

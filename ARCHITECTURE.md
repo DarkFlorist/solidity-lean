@@ -37,7 +37,7 @@ future direction is sketched in `docs/compile-to-yul-readiness.md`; it is a
 
 Matched to `evm-compiler` exactly so the shared types are literally identical:
 
-- **Lean toolchain**: `leanprover/lean4:v4.28.0`.
+- **Lean toolchain**: `leanprover/lean4:v4.36.0`.
 - **EVMYulLean**: `danrobinson/EVMYulLean @ 3c5c44a6` as a real Lake git
   dependency. `State`, `SharedState`, `Substate`, `UInt256`, account/log/block
   types come from the pin — no local shims. The former local

@@ -422,6 +422,108 @@ def decodeBytesTailWrap? (argData : Bytes) (base relSlot : Nat) :
       else
         Except.ok (Value.bytes (readBytesZeroPad argData addr2 length))
 
+def decodeDynamicArrayValuesWith?
+    (decode : Bytes -> Nat -> Ty -> Except RevertData Value)
+    (lazy : Bool) (argData : Bytes) (offset : Nat) (elementTy : Ty) :
+    Nat -> Nat -> Except RevertData (List Value)
+    | 0, _ => Except.ok []
+    | remaining + 1, index => do
+        let value ←
+          match
+            decode (argData.drop (offset + wordBytes)) index elementTy
+          with
+          | Except.ok v => Except.ok v
+          | Except.error e =>
+              -- On the calldata (lazy) path, the eager head-area presence
+              -- check below already guaranteed every element's head words
+              -- are present, so a decode failure here is a *value*
+              -- validation failure (dirty bool/address/bytesN, or a nested
+              -- dynamic element's malformed inner offset/length), never a
+              -- bounds failure. solc validates such elements only on
+              -- ACCESS, so substitute the deferred-invalid marker instead
+              -- of reverting at the boundary. This now covers value-type
+              -- (non-`isDynamicAbi`) elements too, not just dynamic ones.
+              if lazy then
+                -- WS3 / #129: a `bytes`/`string` element of a *calldata*
+                -- array (`bytes[]`/`string[]`) whose tail offset the naive
+                -- `.drop` decode could not follow is exactly the EVM's
+                -- `access_calldata_tail` WRAP regime: a high-bit ("negative")
+                -- offset that solc accepts via SIGNED `slt` and resolves with
+                -- MOD-2^256 pointer arithmetic. Retry that element through the
+                -- faithful wrap decoder. base_ref = arrayPos = offset +
+                -- wordBytes; the tail-offset word is at base_ref +
+                -- index*wordBytes (step = 1 for a dynamic element). A forward
+                -- in-bounds offset never reaches here (the `.drop` decode
+                -- already succeeded with the identical bytes); only the
+                -- wrap / genuine-failure regime does. On wrap-success this
+                -- yields the real bytes (the fix); on genuine failure
+                -- (positive-OOB / oversized length / short tail) it falls
+                -- back to the deferred marker, so a never-accessed malformed
+                -- element still does not revert at the boundary.
+                match elementTy with
+                | Ty.bytesCalldata =>
+                    match decodeBytesTailWrap? argData (offset + wordBytes)
+                        ((offset + wordBytes) + index * wordBytes) with
+                    | Except.ok v => Except.ok v
+                    | Except.error _ =>
+                        Except.ok (Value.calldataDeferredInvalid elementTy)
+                | _ => Except.ok (Value.calldataDeferredInvalid elementTy)
+              else
+                Except.error e
+        let step ← abiArgOpt (Ty.abiHeadWords? elementTy)
+        let rest ← decodeDynamicArrayValuesWith? decode lazy argData offset elementTy remaining
+          (index + step)
+        Except.ok (value :: rest)
+
+def decodeArrayValuesWith?
+    (decode : Bytes -> Nat -> Ty -> Except RevertData Value)
+    (lazy : Bool) (elementTy : Ty) (arrayData : Bytes) :
+    Nat -> Nat -> Except RevertData (List Value)
+    | 0, _ => Except.ok []
+    | remaining + 1, index => do
+        let value ←
+          match decode arrayData index elementTy with
+          | Except.ok v => Except.ok v
+          | Except.error e =>
+              -- calldata (lazy) path: the enclosing branch's eager
+              -- head-area presence check guarantees bounds, so a failure
+              -- here is a value/inner validation failure that solc defers
+              -- to access time — substitute the deferred-invalid marker.
+              if lazy then
+                Except.ok (Value.calldataDeferredInvalid elementTy)
+              else
+                Except.error e
+        let step ← abiArgOpt (Ty.abiHeadWords? elementTy)
+        let rest ← decodeArrayValuesWith? decode lazy elementTy arrayData remaining (index + step)
+        Except.ok (value :: rest)
+
+def decodeTupleValuesWith?
+    (decode : Bytes -> Nat -> Ty -> Except RevertData Value)
+    (lazy : Bool) (tupleData : Bytes) :
+    List Ty -> Nat -> Except RevertData (List Value)
+    | [], _ => Except.ok []
+    | ty :: tys, index => do
+        let value ←
+          match decode tupleData index ty with
+          | Except.ok v => Except.ok v
+          | Except.error e =>
+              -- calldata (lazy) path: the eager head-area presence check
+              -- (either branch below) guarantees every member's head words
+              -- are present, so a failure here is a value/inner validation
+              -- failure that solc defers to access — substitute the marker.
+              -- Covers static value members (dirty bool/address/bytesN) of
+              -- a calldata struct, not just dynamic members.
+              if lazy then
+                match ty, readWord? tupleData (wordBytes * index) with
+                | .address, some raw
+                | .bool, some raw => Except.ok (.abiLazy (.dirtyCalldataWord raw) (.word 0))
+                | _, _ => Except.ok (Value.calldataDeferredInvalid ty)
+              else
+                Except.error e
+        let step ← abiArgOpt (Ty.abiHeadWords? ty)
+        let rest ← decodeTupleValuesWith? decode lazy tupleData tys (index + step)
+        Except.ok (value :: rest)
+
 -- Returns `Except RevertData Value`: `Except.error RevertData.empty` is solc's
 -- empty `revert(0, 0)` (bounds / dirty-value / enum-range failure), while
 -- `Except.error RevertData.memoryAllocationTooLarge` is Panic(0x41), raised only
@@ -506,56 +608,6 @@ def decodeValueAtWithFuel? : Nat -> Bool -> Bytes -> Nat -> Ty -> Except RevertD
       -- termination measure is preserved. `lazy` is threaded unchanged into the
       -- element decode, so an eager array of eager reference elements fires each
       -- element's own Panic(0x41) guard.
-      let rec decodeDynamicArrayValues? :
-          Nat -> Nat -> Except RevertData (List Value)
-        | 0, _ => Except.ok []
-        | remaining + 1, index => do
-            let value ←
-              match
-                decodeValueAtWithFuel? fuel lazy
-                  (argData.drop (offset + wordBytes)) index elementTy
-              with
-              | Except.ok v => Except.ok v
-              | Except.error e =>
-                  -- On the calldata (lazy) path, the eager head-area presence
-                  -- check below already guaranteed every element's head words
-                  -- are present, so a decode failure here is a *value*
-                  -- validation failure (dirty bool/address/bytesN, or a nested
-                  -- dynamic element's malformed inner offset/length), never a
-                  -- bounds failure. solc validates such elements only on
-                  -- ACCESS, so substitute the deferred-invalid marker instead
-                  -- of reverting at the boundary. This now covers value-type
-                  -- (non-`isDynamicAbi`) elements too, not just dynamic ones.
-                  if lazy then
-                    -- WS3 / #129: a `bytes`/`string` element of a *calldata*
-                    -- array (`bytes[]`/`string[]`) whose tail offset the naive
-                    -- `.drop` decode could not follow is exactly the EVM's
-                    -- `access_calldata_tail` WRAP regime: a high-bit ("negative")
-                    -- offset that solc accepts via SIGNED `slt` and resolves with
-                    -- MOD-2^256 pointer arithmetic. Retry that element through the
-                    -- faithful wrap decoder. base_ref = arrayPos = offset +
-                    -- wordBytes; the tail-offset word is at base_ref +
-                    -- index*wordBytes (step = 1 for a dynamic element). A forward
-                    -- in-bounds offset never reaches here (the `.drop` decode
-                    -- already succeeded with the identical bytes); only the
-                    -- wrap / genuine-failure regime does. On wrap-success this
-                    -- yields the real bytes (the fix); on genuine failure
-                    -- (positive-OOB / oversized length / short tail) it falls
-                    -- back to the deferred marker, so a never-accessed malformed
-                    -- element still does not revert at the boundary.
-                    match elementTy with
-                    | Ty.bytesCalldata =>
-                        match decodeBytesTailWrap? argData (offset + wordBytes)
-                            ((offset + wordBytes) + index * wordBytes) with
-                        | Except.ok v => Except.ok v
-                        | Except.error _ =>
-                            Except.ok (Value.calldataDeferredInvalid elementTy)
-                    | _ => Except.ok (Value.calldataDeferredInvalid elementTy)
-                  else
-                    Except.error e
-            let step ← abiArgOpt (Ty.abiHeadWords? elementTy)
-            let rest ← decodeDynamicArrayValues? remaining (index + step)
-            Except.ok (value :: rest)
       let step ← abiArgOpt (Ty.abiHeadWords? elementTy)
       -- Head-area presence check (solc `abi_decode_available_length_*_array`:
       -- `srcEnd := add(arrayPos, mul(length, headStride)); if gt(srcEnd, end)`):
@@ -574,32 +626,14 @@ def decodeValueAtWithFuel? : Nat -> Bool -> Bytes -> Nat -> Ty -> Except RevertD
             (length * step * wordBytes)).isNone then
         Except.error RevertData.empty
       else do
-        let values ← decodeDynamicArrayValues? length 0
+        let values ← decodeDynamicArrayValuesWith? (decodeValueAtWithFuel? fuel lazy) lazy
+            argData offset elementTy length 0
         Except.ok (Value.dynamicArray values)
   | fuel + 1, lazy, argData, headIndex, Ty.fixedArray size elementTy =>
       -- A fixed-size memory array `T[N]` allocates, but `N` is a compile-time
       -- constant (`size`), never attacker-controlled, so no length-panic arises
       -- here; an oversized inner *dynamic* element fires its own guard via the
       -- threaded (`lazy = false`) element decode below.
-      let rec decodeArrayValues? (arrayData : Bytes) :
-          Nat -> Nat -> Except RevertData (List Value)
-        | 0, _ => Except.ok []
-        | remaining + 1, index => do
-            let value ←
-              match decodeValueAtWithFuel? fuel lazy arrayData index elementTy with
-              | Except.ok v => Except.ok v
-              | Except.error e =>
-                  -- calldata (lazy) path: the enclosing branch's eager
-                  -- head-area presence check guarantees bounds, so a failure
-                  -- here is a value/inner validation failure that solc defers
-                  -- to access time — substitute the deferred-invalid marker.
-                  if lazy then
-                    Except.ok (Value.calldataDeferredInvalid elementTy)
-                  else
-                    Except.error e
-            let step ← abiArgOpt (Ty.abiHeadWords? elementTy)
-            let rest ← decodeArrayValues? arrayData remaining (index + step)
-            Except.ok (value :: rest)
       if Ty.isDynamicAbi elementTy then
         do
         let offset ← abiArgOpt (readWord? argData (wordBytes * headIndex))
@@ -614,7 +648,8 @@ def decodeValueAtWithFuel? : Nat -> Bool -> Bytes -> Nat -> Ty -> Except RevertD
             (size * step * wordBytes)).isNone then
           Except.error RevertData.empty
         else do
-          let values ← decodeArrayValues? (argData.drop offset) size 0
+          let values ← decodeArrayValuesWith? (decodeValueAtWithFuel? fuel lazy) lazy
+              elementTy (argData.drop offset) size 0
           Except.ok (Value.fixedArray values)
       else
         do
@@ -627,33 +662,10 @@ def decodeValueAtWithFuel? : Nat -> Bool -> Bytes -> Nat -> Ty -> Except RevertD
             (size * step * wordBytes)).isNone then
           Except.error RevertData.empty
         else do
-          let values ← decodeArrayValues? argData size headIndex
+          let values ← decodeArrayValuesWith? (decodeValueAtWithFuel? fuel lazy) lazy
+              elementTy argData size headIndex
           Except.ok (Value.fixedArray values)
   | fuel + 1, lazy, argData, headIndex, Ty.tuple elementTys =>
-      let rec decodeTupleValues? (tupleData : Bytes) :
-          List Ty -> Nat -> Except RevertData (List Value)
-        | [], _ => Except.ok []
-        | ty :: tys, index => do
-            let value ←
-              match decodeValueAtWithFuel? fuel lazy tupleData index ty with
-              | Except.ok v => Except.ok v
-              | Except.error e =>
-                  -- calldata (lazy) path: the eager head-area presence check
-                  -- (either branch below) guarantees every member's head words
-                  -- are present, so a failure here is a value/inner validation
-                  -- failure that solc defers to access — substitute the marker.
-                  -- Covers static value members (dirty bool/address/bytesN) of
-                  -- a calldata struct, not just dynamic members.
-                  if lazy then
-                    match ty, readWord? tupleData (wordBytes * index) with
-                    | .address, some raw
-                    | .bool, some raw => Except.ok (.abiLazy (.dirtyCalldataWord raw) (.word 0))
-                    | _, _ => Except.ok (Value.calldataDeferredInvalid ty)
-                  else
-                    Except.error e
-            let step ← abiArgOpt (Ty.abiHeadWords? ty)
-            let rest ← decodeTupleValues? tupleData tys (index + step)
-            Except.ok (value :: rest)
       if Ty.listHasDynamicAbi elementTys then
         do
         let offset ← abiArgOpt (readWord? argData (wordBytes * headIndex))
@@ -669,7 +681,8 @@ def decodeValueAtWithFuel? : Nat -> Bool -> Bytes -> Nat -> Ty -> Except RevertD
             (headWords * wordBytes)).isNone then
           Except.error RevertData.empty
         else do
-          let values ← decodeTupleValues? (argData.drop offset) elementTys 0
+          let values ← decodeTupleValuesWith? (decodeValueAtWithFuel? fuel lazy) lazy
+              (argData.drop offset) elementTys 0
           Except.ok (Value.tuple values)
       else
         do
@@ -681,11 +694,13 @@ def decodeValueAtWithFuel? : Nat -> Bool -> Bytes -> Nat -> Ty -> Except RevertD
             (headWords * wordBytes)).isNone then
           Except.error RevertData.empty
         else do
-          let values ← decodeTupleValues? argData elementTys headIndex
+          let values ← decodeTupleValuesWith? (decodeValueAtWithFuel? fuel lazy) lazy
+              argData elementTys headIndex
           Except.ok (Value.tuple values)
   -- `enumStorage` is a storage-layout-only type; it never appears in an ABI
   -- position (params/returns lower enums to `uint256` + `AbiCleanup.enum`).
   | _fuel + 1, _lazy, _, _, Ty.enumStorage _ => Except.error RevertData.empty
+termination_by structural fuel _ _ _ _ => fuel
 
 def decodeValueAt? (lazy : Bool) (argData : Bytes) (headIndex : Nat)
     (ty : Ty) : Except RevertData Value :=
@@ -873,7 +888,7 @@ def encodeReturnOutputForDispatch? (dispatchKind : AbiDispatchKind)
   match dispatchKind, returns, values with
   | AbiDispatchKind.fallback, [], [] => some []
   | AbiDispatchKind.fallback,
-      [{ ty := Ty.bytesCalldata, name := _ }], [Value.bytes bytes] =>
+      [{ ty := Ty.bytesCalldata, name := _, isStorageRef := false }], [Value.bytes bytes] =>
       some (normalizeBytes bytes)
   | _, _, _ => encodeValues? (returns.map BindingDecl.ty) values
 
@@ -917,7 +932,7 @@ def FunctionDef.encodeFallbackOutput? (function : FunctionDef)
     (values : List Value) : Option Bytes :=
   match function.returns, values with
   | [], [] => some []
-  | [{ ty := Ty.bytesCalldata, name := _ }], [Value.bytes bytes] =>
+  | [{ ty := Ty.bytesCalldata, name := _, isStorageRef := false }], [Value.bytes bytes] =>
       some (normalizeBytes bytes)
   | _, _ => encodeValues? (function.returns.map BindingDecl.ty) values
 
