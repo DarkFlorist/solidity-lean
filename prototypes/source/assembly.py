@@ -66,6 +66,19 @@ def word_bool(expr):
     return choose(expr, lit(1), lit(0))
 
 
+def empty_revert(block):
+    """Recognize a block that is exactly revert(0, 0): revert with empty data."""
+    stmts = block['AST']['statements']
+    if (
+        len(stmts) != 1
+        or stmts[0]['nodeType'] != 'YulExpressionStatement'
+        or block['externalReferences']
+        or yul_expr(stmts[0]['expression']) != ('revert', 0, 0)
+    ):
+        return None
+    return n('ExpressionStatement', expression=call(ident('revert')))
+
+
 def raw_rethrow(block, declarations):
     """Recognize revert(add(data, 32), mload(data)) on one resolved bytes memory value."""
     stmts = block['AST']['statements']
@@ -395,13 +408,11 @@ def clone_code_fields(block, declarations, known_lengths):
             (r for r in block['externalReferences'] if r['src'] == size_arg['src']), {}
         )
         count = known_lengths.get(size_ref.get('declaration'))
-    if (
-        not isinstance(offset, str)
-        or not isinstance(count, int)
-        or count > (32 if ptr == 0 else 256)
-    ):
+    if not isinstance(count, int) or count > (32 if ptr == 0 else 256):
         return None
     refs = {}
+    # uint256 constants with a literal number value; their value is inlined.
+    constants = {}
     for ref in block['externalReferences']:
         decl = declarations.get(ref['declaration'], {})
         if (
@@ -409,10 +420,20 @@ def clone_code_fields(block, declarations, known_lengths):
             or ref['isSlot']
             or ref['isOffset']
             or ref['valueSize'] != 1
-            or decl.get('stateVariable')
             or not decl.get('name')
         ):
             return None
+        if decl.get('stateVariable'):
+            value = decl.get('value') or {}
+            if (
+                not decl.get('constant')
+                or decl.get('typeDescriptions', {}).get('typeString') != 'uint256'
+                or value.get('nodeType') != 'Literal'
+                or value.get('kind') != 'number'
+                or value.get('subdenomination')
+            ):
+                return None
+            constants[decl['name']] = int(value['value'].replace('_', ''), 0)
         refs[ref['src']] = decl
     builtins = {
         v['functionName']['src']
@@ -435,15 +456,48 @@ def clone_code_fields(block, declarations, known_lengths):
             if decl['name'] != node.get('name'):
                 return None
             bindings[decl['name']] = decl.get('typeDescriptions', {}).get('typeString')
-    if bindings.get(offset) != 'uint256':
-        return None
+    # The source offset is a uint256 local, or a wrapping add/mul tree over number
+    # literals, uint256 locals and inlined constants that is evaluated once.
+    offset_names = set()
+
+    def offset_value(term):
+        if isinstance(term, int):
+            return lit(term)
+        if isinstance(term, str):
+            if term in constants:
+                return lit(constants[term])
+            if bindings.get(term) != 'uint256':
+                raise Unsupported('clone code offset')
+            offset_names.add(term)
+            return ident(term)
+        if isinstance(term, tuple) and len(term) == 3 and term[0] in ('add', 'mul'):
+            return binary(
+                '+' if term[0] == 'add' else '*', offset_value(term[1]), offset_value(term[2])
+            )
+        raise Unsupported('clone code offset')
+
+    if isinstance(offset, str) and offset not in constants:
+        if bindings.get(offset) != 'uint256':
+            return None
+        offset_init = None
+    else:
+        try:
+            offset_init = offset_value(offset)
+        except Unsupported:
+            return None
+        offset = '#extoffset'
     fields = []
     pos = 0
     for stmt in statements:
         if stmt['nodeType'] != 'YulAssignment' or len(stmt['variableNames']) != 1:
             return None
         name = stmt['variableNames'][0]['name']
-        if name == offset or any(name == f[0] for f in fields):
+        if (
+            name == offset
+            or name in offset_names
+            or name in constants
+            or any(name == f[0] for f in fields)
+        ):
             return None
         target = bindings.get(name)
         if target not in ('address', 'uint248', 'uint256'):
@@ -495,6 +549,10 @@ def clone_code_fields(block, declarations, known_lengths):
         typeName=n('ElementaryTypeName', name='bytes'), storageLocation='memory'
     )
     result = [n('VariableDeclarationStatement', declarations=[decl], initialValue=code)]
+    if offset_init is not None:
+        # Yul arithmetic wraps modulo 2^256.
+        result.append(local(offset, lit(0)))
+        result.append(n('UncheckedBlock', statements=[assign(offset, offset_init)]))
     index = '#extindex'
     word = '#extword'
     result.extend([local(index, lit(0)), local(word, lit(0))])
@@ -1037,6 +1095,9 @@ def lower_block(
     fields = clone_code_fields(block, declarations, known_lengths)
     if fields:
         return fields, set()
+    empty = empty_revert(block)
+    if empty:
+        return empty, set()
     rethrow = raw_rethrow(block, declarations)
     if rethrow:
         return rethrow, {'#yul.rethrow'}
