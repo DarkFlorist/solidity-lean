@@ -34,6 +34,14 @@ function inner(uint256 a) pure returns (uint256) { return a * 2; }
 function outer(uint256 a) pure returns (uint256) { return a + 1; }
 function sink(uint256 a) pure returns (uint256) { return a + 1; }
 
+library FreeArithmetic {
+    function add(uint256 a, uint256 b) internal pure returns (uint256) { return a + b; }
+}
+
+function addThree(uint256 x) pure returns (uint256) {
+    return FreeArithmetic.add(FreeArithmetic.add(x, 1), 2);
+}
+
 struct P { uint256 x; uint256 y; }
 function mk(uint256 a, uint256 b) pure returns (P memory) { return P(a, b); }
 function sum(P memory p) pure returns (uint256) { return p.x + p.y; }
@@ -45,6 +53,10 @@ contract FreeFnNestedArgHarnessTarget {
     // run(5): inner(5) = 10, outer(10) = 11.
     function run(uint256 x) external pure returns (uint256) {
         return outer(inner(x));
+    }
+
+    function runLibrary(uint256 x) external pure returns (uint256) {
+        return addThree(x);
     }
 
     // Contract MEMBER `member`, with a FREE `inner` nested in its arg position:

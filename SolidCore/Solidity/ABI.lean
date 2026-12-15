@@ -748,6 +748,55 @@ def decodeFunctionArgs? (function : FunctionDef)
   else
     abiArgOpt (AbiCleanups.lazyParamValues function.paramAbiCleanups values)
 
+private def attachCalldataArrayElements? (argData : Bytes) (headOffset : Nat)
+    (elementTy : Ty) (values : List Value) : Except RevertData Value := do
+  let base ← abiArgOpt (readWord? argData headOffset)
+  let stride ← abiArgOpt (elementTy.abiHeadWords?)
+  let elements := base + wordBytes
+  let values ← values.zipIdx.mapM fun (value, index) => do
+    match value with
+    | .tuple _ | .fixedArray _ =>
+        let head := index * stride * wordBytes
+        let relative ←
+          if elementTy.isDynamicAbi then abiArgOpt (readWord? argData (elements + head))
+          else pure head
+        pure (Value.abiLazy (.calldataPointer (selectorBytes + elements + relative)) value)
+    | _ => pure value
+  pure (.dynamicArray values)
+
+private def attachCalldataPointers (argData : Bytes) :
+    Nat → List (Ty × AbiCleanup × Value) → Except RevertData (List Value)
+  | _, [] => pure []
+  | headIndex, (ty, cleanup, value) :: rest => do
+      let headWords ← abiArgOpt (ty.abiHeadWords?)
+      let headOffset := headIndex * wordBytes
+      let value ← match ty, value with
+        | .dynamicArray elementTy, .dynamicArray values =>
+            if AbiCleanup.decodeLazy cleanup then
+              match elementTy with
+              | .tuple _ | .fixedArray .. =>
+                  attachCalldataArrayElements? argData headOffset elementTy values
+              | _ => pure value
+            else pure value
+        | .tuple _, _ | .fixedArray .., _ =>
+            if AbiCleanup.decodeLazy cleanup then do
+              let offset ←
+                if ty.isDynamicAbi then abiArgOpt (readWord? argData headOffset)
+                else pure headOffset
+              pure (Value.abiLazy (.calldataPointer (selectorBytes + offset)) value)
+            else pure value
+        | _, _ => pure value
+      let rest ← attachCalldataPointers argData (headIndex + headWords) rest
+      pure (value :: rest)
+
+private def decodeCallArgsWithPointers? (function : FunctionDef)
+    (argData : Bytes) : Except RevertData (List Value) := do
+  let values ← decodeFunctionArgs? function argData
+  if function.paramAbiCleanups.length == function.params.length then
+    attachCalldataPointers argData 0
+      ((function.params.map BindingDecl.ty).zip (function.paramAbiCleanups.zip values))
+  else pure values
+
 def decodeFunctionArgsStrict? (function : FunctionDef)
     (argData : Bytes) : Option (List Value) := do
   let values ← decodeArgs? (function.params.map BindingDecl.ty) argData
@@ -906,7 +955,8 @@ def Contract.callFallbackAtFromWithContext? (fuel : Nat)
       if function.acceptsValue value then
         match FunctionDef.call? fuel contract.table context function state args with
         | some (CallResult.returned state' values) => do
-            let output ← FunctionDef.encodeFallbackOutput? function values
+            let output ← state'.rawReturnData?.orElse fun () =>
+              FunctionDef.encodeFallbackOutput? function values
             some { success := true, output, state := state' }
         | some (CallResult.reverted state' revert) => do
             let output ← Contract.encodeRevertData? contract revert
@@ -943,8 +993,8 @@ def Contract.callReceiveOrFallbackAtFromWithContext? (fuel : Nat)
         if function.acceptsValue value then
           match FunctionDef.call? fuel contract.table context function state [] with
           | some (CallResult.returned state' values) => do
-              let output ← encodeValues?
-                (function.returns.map BindingDecl.ty) values
+              let output ← state'.rawReturnData?.orElse fun () =>
+                encodeValues? (function.returns.map BindingDecl.ty) values
               some { success := true, output, state := state' }
           | some (CallResult.reverted state' revert) => do
               let output ← Contract.encodeRevertData? contract revert
@@ -983,7 +1033,7 @@ def Contract.callCalldataAtFromWithContext? (fuel : Nat)
       match contract.findFunctionBySelector? selector with
       | some function =>
           match
-            decodeFunctionArgs? function (calldata.drop selectorBytes)
+            decodeCallArgsWithPointers? function (calldata.drop selectorBytes)
           with
           | Except.ok args =>
               let context :=
@@ -992,8 +1042,8 @@ def Contract.callCalldataAtFromWithContext? (fuel : Nat)
               if function.acceptsValue value then
                 match function.call? fuel contract.table context state args with
                 | some (CallResult.returned state' values) => do
-                    let output ← encodeValues?
-                      (function.returns.map BindingDecl.ty) values
+                    let output ← state'.rawReturnData?.orElse fun () =>
+                      encodeValues? (function.returns.map BindingDecl.ty) values
                     some { success := true, output, state := state' }
                 | some (CallResult.reverted state' revert) => do
                     let output ← Contract.encodeRevertData? contract revert
@@ -1209,7 +1259,8 @@ def liftAbiEncode : Option AbiCallResult → SolI AbiCallResult
 def Contract.encodeCalldataResult? (contract : Contract) (function : FunctionDef) :
     CallResult → Option AbiCallResult
   | CallResult.returned state' values => do
-      let output ← encodeValues? (function.returns.map BindingDecl.ty) values
+      let output ← state'.rawReturnData?.orElse fun () =>
+        encodeValues? (function.returns.map BindingDecl.ty) values
       some { success := true, output, state := state' }
   | CallResult.reverted state' revert => do
       let output ← Contract.encodeRevertData? contract revert
@@ -1218,7 +1269,8 @@ def Contract.encodeCalldataResult? (contract : Contract) (function : FunctionDef
 def Contract.encodeFallbackResult? (contract : Contract) (function : FunctionDef) :
     CallResult → Option AbiCallResult
   | CallResult.returned state' values => do
-      let output ← FunctionDef.encodeFallbackOutput? function values
+      let output ← state'.rawReturnData?.orElse fun () =>
+        FunctionDef.encodeFallbackOutput? function values
       some { success := true, output, state := state' }
   | CallResult.reverted state' revert => do
       let output ← Contract.encodeRevertData? contract revert
@@ -1272,7 +1324,7 @@ def Contract.callCalldataAtFromWithContext (fuel : Nat)
       match contract.findFunctionBySelector? selector with
       | some function =>
           match
-            decodeFunctionArgs? function (calldata.drop selectorBytes)
+            decodeCallArgsWithPointers? function (calldata.drop selectorBytes)
           with
           | Except.ok args =>
               let context :=

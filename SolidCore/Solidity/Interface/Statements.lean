@@ -2611,6 +2611,29 @@ def tupleAssignBitAwareCore? (storageNames : List Name) (env : TypeEnv)
           (SolidCore.Solidity.Source.Expr.tuple coreExprs))
     else none
 
+private def externalTupleAssignmentCore? (storageNames : List Name)
+    (env : TypeEnv) (externalCallKindEnv : ExternalCallKindEnv)
+    (lhsItems : List TupleItem) (expr : Expr) : Option CoreStmt := do
+  let returnTys ← Expr.externalCallDeclaredReturnTysWithKindEnv?
+    storageNames env externalCallKindEnv expr
+  if returnTys.length != lhsItems.length then none else some ()
+  let targets ← lhsItems.mapM fun
+    | .hole => some none
+    | .value lhs => some <$> Expr.toCoreLValueWithEnv? storageNames env lhs
+  let targetTys ← lhsItems.mapM fun
+    | .hole => some none
+    | .value lhs => some <$> Expr.abiTyWithEnv? env lhs
+  Expr.externalCallWithReturnsCoreWithKindEnv?
+    (argEnvLower := Expr.externalCallArgEnvLower storageNames env)
+    storageNames env externalCallKindEnv "#externalTupleReturn" returnTys expr
+    (fun bindings =>
+      let values := (targetTys.zip bindings).map fun (ty?, binding) =>
+        let value := SolidCore.Solidity.Source.Expr.var binding.name
+        match ty? with
+        | some ty => Ty.implicitCleanupCore ty value
+        | none => value
+      .assignTuple targets (.tuple values))
+
 /-- FB1 (tuple-RHS lane cleanup), DECLARATION form `(T0 a, …) = (r0, …)`. Same
     fix as `tupleAssignBitAwareCore?`, but the per-component target type is the
     declared binding type and the pieces mirror the literal-tuple decl lowering
@@ -3657,6 +3680,25 @@ def Stmt.lowerCore? (internalFuel : Nat) (ctx? : Option StmtLoweringCtx)
       some (.bindRawSlot name layout base)
   | Stmt.empty => some SolidCore.Solidity.Source.Stmt.skip
   | Stmt.inlineAssembly "" => some SolidCore.Solidity.Source.Stmt.skip
+  | Stmt.inlineYul assembly => do
+      let layouts ← assembly.storageSlots.mapM fun index => do
+        let ctx ← ctx?
+        let name ← assembly.externals[index]?
+        if !StorageRefEnv.isStorageRef ctx.storageRefEnv name then none else some ()
+        let ty ← TypeEnv.lookup? ctx.env name
+        let layout ← Ty.toCoreStorageLayout? ty
+        some (index, layout)
+      let structs ← assembly.memoryStructs.mapM fun index => do
+        let ctx ← ctx?
+        let name ← assembly.externals[index]?
+        let ty ← TypeEnv.lookup? ctx.env name
+        match ← Ty.toCore? ty with
+        | .tuple fields =>
+            if fields.all SolidCore.Solidity.Source.Ty.isYulMemoryStructField then
+              some (index, fields)
+            else none
+        | _ => none
+      some (.inlineYul assembly layouts structs)
   -- Solidity accepts the special base-dispatch namespace as a bare
   -- expression statement (`super;`). Merely evaluating that namespace has
   -- no runtime effect; only a member call such as `super.f()` dispatches.
@@ -4069,12 +4111,30 @@ def Stmt.lowerCore? (internalFuel : Nat) (ctx? : Option StmtLoweringCtx)
                                 (SolidCore.Solidity.Source.Expr.tuple coreExprs) ]))
       | Stmt.expr
           (Expr.assign (Expr.tuple lhsItems) AssignOp.assign expr) =>
+          let rebuild := fun rhs =>
+            Stmt.expr (Expr.assign (Expr.tuple lhsItems) AssignOp.assign rhs)
+          let lowerExternal := externalTupleAssignmentCore? storageNames env externalCallKindEnv lhsItems
+          let external :=
+            match expr with
+            | Expr.ternary cond thenExpr elseExpr => do
+                let thenCore ← lowerExternal thenExpr
+                let elseCore ← lowerExternal elseExpr
+                FunctionDecl.conditionUseCoreWithInternalCalls?
+                  internalFuel storageRefEnv env externalCallKindEnv
+                  storageNames modifiers functions freeFunctions cond
+                  (fun condCore => .ifElse condCore thenCore elseCore)
+            | _ => lowerExternal expr
           match Expr.lowLevelTupleAssignCore? storageNames env lhsItems expr with
           | some coreStmt => some coreStmt
           | none =>
-              Stmt.toCore? storageNames
-                (Stmt.expr
-                  (Expr.assign (Expr.tuple lhsItems) AssignOp.assign expr))
+              match external with
+              | some coreStmt => some coreStmt
+              | none =>
+                  match Stmt.argPositionHoist?
+                      internalFuel storageRefEnv env externalCallKindEnv storageNames
+                      modifiers functions freeFunctions returnTys expr rebuild with
+                  | some coreStmt => some coreStmt
+                  | none => Stmt.toCore? storageNames (rebuild expr)
       | Stmt.expr
           (Expr.call
             (Expr.member (Expr.call (Expr.ident name) args) "push")
@@ -5966,11 +6026,12 @@ def Stmt.lowerCore? (internalFuel : Nat) (ctx? : Option StmtLoweringCtx)
                   match returnTys with
                   | [] => Stmt.toCore? storageNames fallback
                   | _ :: _ =>
-                      match
-                          returnValuesCoreWithReturnTys? storageNames env
-                            returnTys thenExpr,
-                          returnValuesCoreWithReturnTys? storageNames env
-                            returnTys elseExpr with
+                      let lowerBranch := fun branch =>
+                        (returnValuesCoreWithReturnTys? storageNames env returnTys branch).orElse
+                          (fun _ => Expr.externalCallReturnCoreWithKindEnv?
+                            (argEnvLower := Expr.externalCallArgEnvLower storageNames env)
+                            storageNames env externalCallKindEnv returnTys branch)
+                      match lowerBranch thenExpr, lowerBranch elseExpr with
                       | some thenCore, some elseCore =>
                           FunctionDecl.conditionUseCoreWithInternalCalls?
                             internalFuel storageRefEnv env externalCallKindEnv
@@ -9857,17 +9918,24 @@ def Stmt.anfPreprocess (structEnv : StructEnv) (internalFuel : Nat)
               else
                 Stmt.anfNormalizeSelf? structEnv functions freeFunctions env
                   externalCallKindEnv storageNames eventIndexedEnv stmt1
-          | Stmt.returnValues (some (Expr.tuple _)) => none
+          | Stmt.returnValues (some (Expr.tuple items)) =>
+              Stmt.anfNormalizeExternalTupleReturn? structEnv functions freeFunctions env
+                externalCallKindEnv storageNames returnTys items
           | Stmt.returnValues
               (some (Expr.call (Expr.typeName _)
                 [Arg.positional (Expr.member _ "selector")])) => none
-          | Stmt.expr e@(Expr.call _ _) =>
-              match Expr.anfHoistableCallTy? functions freeFunctions env
-                  externalCallKindEnv storageNames e with
-              | some _ => none
-              | none =>
-                  Stmt.anfNormalizeSelf? structEnv functions freeFunctions env
-                    externalCallKindEnv storageNames eventIndexedEnv stmt1
+          | Stmt.expr e@(Expr.call callee _) =>
+              let hasCallReceiver := match callee with
+                | Expr.member receiver _ => Expr.anfReceiverIsCall receiver
+                | _ => false
+              -- A typed discarded result can lower directly only when its
+              -- receiver does not itself need a call prelude.
+              if !hasCallReceiver &&
+                  (Expr.anfHoistableCallTy? functions freeFunctions env
+                    externalCallKindEnv storageNames e).isSome then none
+              else
+                Stmt.anfNormalizeSelf? structEnv functions freeFunctions env
+                  externalCallKindEnv storageNames eventIndexedEnv stmt1
           | Stmt.expr e@(Expr.callWithOptions _ _ _) =>
               match Expr.anfHoistableCallTy? functions freeFunctions env
                   externalCallKindEnv storageNames e with
@@ -9876,6 +9944,23 @@ def Stmt.anfPreprocess (structEnv : StructEnv) (internalFuel : Nat)
                   Stmt.anfNormalizeSelf? structEnv functions freeFunctions env
                     externalCallKindEnv storageNames eventIndexedEnv stmt1
           | Stmt.expr (Expr.member _ "selector") => none
+          | Stmt.expr (Expr.assign (Expr.tuple targets) AssignOp.assign rhs@(Expr.call (Expr.ident _) _)) =>
+              -- Normalize the arguments without hoisting the assignment targets.
+              -- The tuple lowering still evaluates their indexes after the call.
+              match Expr.anfHoist functions freeFunctions env externalCallKindEnv
+                  storageNames anfHoistFuel 0 rhs with
+              | (_, prelude@(_ :: _), call@(Expr.call (Expr.ident _) _)) =>
+                  some (Stmt.annotateAbi env
+                    (Stmt.resolveStructs structEnv env
+                      (Stmt.block (prelude ++
+                        [Stmt.expr (Expr.assign (Expr.tuple targets) AssignOp.assign call)]))))
+              | _ => none
+          | Stmt.expr (Expr.assign (Expr.tuple targets) AssignOp.assign
+              (Expr.call (Expr.member receiver name) args)) => do
+              let (prelude, call) ← Expr.anfHoistExternalTupleCall? functions freeFunctions env
+                externalCallKindEnv storageNames receiver name args
+              some (Stmt.annotateAbi env (Stmt.resolveStructs structEnv env
+                (Stmt.block (prelude ++ [Stmt.expr (Expr.assign (Expr.tuple targets) .assign call)]))))
           | Stmt.expr (Expr.assign (Expr.tuple _) _ _) => none
           | _ =>
               Stmt.anfNormalizeSelf? structEnv functions freeFunctions env
@@ -11513,6 +11598,7 @@ def Stmt.expandUsingInSeqFuel :
       | Stmt.continue => (Stmt.continue, env)
       | Stmt.unchecked body => (Stmt.unchecked (expandStmt body), env)
       | Stmt.inlineAssembly code => (Stmt.inlineAssembly code, env)
+      | Stmt.inlineYul assembly => (Stmt.inlineYul assembly, env)
       | Stmt.modifierPlaceholder => (Stmt.modifierPlaceholder, env)
 
 def Stmt.expandUsing (contracts : List ContractDecl)
@@ -11805,6 +11891,7 @@ def Stmt.rewriteLibraryInternalCallsFuel (libraryName : Name)
         (Stmt.rewriteLibraryInternalCallsFuel
           libraryName libraryFunctions env fuel body)
   | _ + 1, Stmt.inlineAssembly code => Stmt.inlineAssembly code
+  | _ + 1, Stmt.inlineYul assembly => Stmt.inlineYul assembly
   | _ + 1, Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 termination_by fuel _ => fuel
 

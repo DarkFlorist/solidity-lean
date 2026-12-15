@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any, Sequence
 
 
@@ -38,6 +39,16 @@ FUNCTION_PARAM_COUNT_BY_ID: dict[int, int] = {}
 # non-null `function` field = solc's resolved operator function) can be lowered
 # to an ordinary internal call of that operator function.
 FUNCTION_NAME_BY_ID: dict[int, str] = {}
+YUL_WORD_BINDINGS_BY_ID: dict[int, str] = {}
+YUL_STORAGE_BINDINGS_BY_ID: dict[int, str] = {}
+YUL_CALLDATA_BINDINGS_BY_ID: dict[int, str] = {}
+YUL_MEMORY_STRUCT_BINDINGS_BY_ID: dict[int, str] = {}
+# Linker names affect references and Lean declaration keys. The compiler AST
+# keeps the original declaration names and IDs.
+CONTRACT_NAMES_BY_ID: dict[int, str] = {}
+TYPE_PATHS_BY_ID: dict[int, tuple[str, str]] = {}
+SOURCE_NAMESPACE_IDS: set[int] = set()
+TOP_LEVEL_NAMES_BY_ID: dict[int, str] = {}
 
 
 SUPPORTED_NODE_TYPES: set[str] = {'Assignment', 'ArrayTypeName', 'BinaryOperation', 'Block', 'Break', 'Conditional', 'Continue', 'ContractDefinition', 'DoWhileStatement', 'ElementaryTypeName', 'ElementaryTypeNameExpression', 'EmitStatement', 'EnumDefinition', 'EnumValue', 'ErrorDefinition', 'EventDefinition', 'ExpressionStatement', 'ForStatement', 'FunctionCall', 'FunctionCallOptions', 'FunctionDefinition', 'FunctionTypeName', 'Identifier', 'IdentifierPath', 'IfStatement', 'IndexAccess', 'IndexRangeAccess', 'InheritanceSpecifier', 'Literal', 'Mapping', 'MemberAccess', 'ModifierDefinition', 'ModifierInvocation', 'NewExpression', 'OverrideSpecifier', 'ParameterList', 'PlaceholderStatement', 'PragmaDirective', 'Return', 'RevertStatement', 'SourceUnit', 'StructDefinition', 'TupleExpression', 'TryCatchClause', 'TryStatement', 'UncheckedBlock', 'UnaryOperation', 'UserDefinedTypeName', 'UserDefinedValueTypeDefinition', 'UsingForDirective', 'VariableDeclaration', 'VariableDeclarationStatement', 'WhileStatement'}
@@ -133,44 +144,32 @@ def path_from_name(name: str) -> str:
 
 
 def path_from_node(node: dict[str, Any]) -> str:
-    node_type = node.get("nodeType")
-    if node_type == "Identifier":
-        name = node.get("name")
-        if not isinstance(name, str):
-            fail("Identifier path missing name")
-        return path_from_name(name)
-    if node_type in ("IdentifierPath", "UserDefinedTypeName"):
-        name = node.get("name") or node.get("pathNode", {}).get("name")
-        if not isinstance(name, str):
-            fail(f"{node_type} missing name")
-        return path_from_segments(name.split("."))
-    if node_type == "MemberAccess":
-        expression = node.get("expression")
-        member = node.get("memberName")
-        if not isinstance(expression, dict) or not isinstance(member, str):
-            fail("MemberAccess path missing expression or memberName")
-        base = node_path_segments(expression)
-        return path_from_segments([*base, member])
-    fail(f"unsupported path node {node_type!r}")
+    return path_from_segments(node_path_segments(node))
 
 
-def node_path_segments(node: dict[str, Any]) -> list[str]:
+def node_path_segments(node: dict[str, Any], *, qualify_members: bool = False) -> list[str]:
+    path_node = node.get("pathNode", {})
+    ref = node.get("referencedDeclaration", path_node.get("referencedDeclaration"))
+    if ref in TOP_LEVEL_NAMES_BY_ID:
+        return [TOP_LEVEL_NAMES_BY_ID[ref]]
+    if ref in SOURCE_NAMESPACE_IDS:
+        fail("unsupported source-unit member access")
     node_type = node.get("nodeType")
-    if node_type == "Identifier":
-        name = node.get("name")
-        if not isinstance(name, str):
-            fail("Identifier path missing name")
-        return [name]
-    if node_type in ("IdentifierPath", "UserDefinedTypeName"):
-        name = node.get("name") or node.get("pathNode", {}).get("name")
+    if node_type in ("Identifier", "IdentifierPath", "UserDefinedTypeName"):
+        name = node.get("name") or path_node.get("name")
         if not isinstance(name, str):
             fail(f"{node_type} missing name")
+        path = TYPE_PATHS_BY_ID.get(ref)
+        if path is not None and (qualify_members or "." in name or path[0].startswith("#source:")):
+            return list(path)
         return name.split(".")
     if node_type == "MemberAccess":
         expression = node.get("expression")
         member = node.get("memberName")
         if not isinstance(expression, dict) or not isinstance(member, str):
             fail("MemberAccess path missing expression or memberName")
+        if ref in TYPE_PATHS_BY_ID:
+            return list(TYPE_PATHS_BY_ID[ref])
         return [*node_path_segments(expression), member]
     fail(f"unsupported path node {node_type!r}")
 
@@ -432,7 +431,18 @@ def frontend_coverage(ast: dict[str, Any]) -> dict[str, Any]:
 
 
 def guard_no_unsupported_nodes(ast: dict[str, Any]) -> None:
-    coverage = frontend_coverage(ast)
+    def solidity_only(value: Any) -> Any:
+        if isinstance(value, dict):
+            if value.get("nodeType") == "InlineAssembly":
+                # Validate the Yul subtree with its own schema.
+                inline_yul_from_node(value)
+                return {"nodeType": "Block", "statements": []}
+            return {key: solidity_only(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [solidity_only(child) for child in value]
+        return value
+
+    coverage = frontend_coverage(solidity_only(ast))
     excluded = coverage["excluded"]
     details = []
     for node_type in sorted(excluded):
@@ -501,14 +511,222 @@ def run_solc_ast(solc: str, path: Path) -> tuple[str, dict[str, Any]]:
     output = (_CACHE.cached("solc-ast", {"tool": identity, "request": request},
                            lambda: _compile_solc_request(solc, request))
               if identity is not None else _compile_solc_request(solc, request))
-    sources = output.get("sources")
     name = source_key(path)
+    return name, source_ast(output, name)
+
+
+def source_ast(output: dict[str, Any], name: str) -> dict[str, Any]:
+    sources = output.get("sources")
     if not isinstance(sources, dict) or name not in sources:
         fail(f"solc output did not contain source {name!r}")
     ast = sources[name].get("ast")
     if not isinstance(ast, dict):
         fail(f"solc output for {name!r} did not contain an AST")
-    return name, ast
+    return ast
+
+
+def read_standard_json_output(path: Path) -> dict[str, Any]:
+    try:
+        output = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        fail(f"cannot read solc output {path}: {exc}")
+    if not isinstance(output, dict):
+        fail("expected a solc standard JSON output object")
+    for diagnostic in output.get("errors", []):
+        if diagnostic.get("severity") == "error":
+            fail(diagnostic.get("formattedMessage") or diagnostic["message"])
+    return output
+
+
+def ast_objects(value: Any):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from ast_objects(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from ast_objects(child)
+
+
+class LinkedSourceUnit(dict[str, Any]):
+    """Original declaration nodes plus the linker names used by Lean."""
+
+    def __init__(
+        self, root: dict[str, Any], nodes: list[dict[str, Any]], selected_id: int,
+        contract_names: dict[int, str], source_namespace_ids: set[int],
+    ):
+        super().__init__(root, nodes=nodes)
+        self.selected_id = selected_id
+        self.contract_names = contract_names
+        self.source_namespace_ids = source_namespace_ids
+
+
+class AnalyzedSourceGraph:
+    """Resolve declaration dependencies before rendering the existing Lean AST."""
+
+    def __init__(self, output: dict[str, Any]):
+        sources = output.get("sources")
+        if not isinstance(sources, dict) or not sources:
+            fail("solc output did not contain any sources")
+        self.units = {name: source_ast(output, name) for name in sorted(sources)}
+        self.source_namespace_ids = {ast["id"] for ast in self.units.values()}
+        self.source_namespace_ids.update(
+            node["id"]
+            for ast in self.units.values()
+            for node in ast["nodes"]
+            if node["nodeType"] == "ImportDirective" and node.get("unitAlias")
+        )
+        self.declarations = {}
+        self.owners = {}
+        self.references = {}
+        for name, ast in self.units.items():
+            for node in ast["nodes"]:
+                if node["nodeType"] in ("ImportDirective", "PragmaDirective", "UsingForDirective"):
+                    continue
+                identity = node["id"]
+                self.declarations[identity] = (name, node)
+                references = set()
+                for child in ast_objects(node):
+                    if "id" in child:
+                        self.owners[child["id"]] = identity
+                    for field in ("referencedDeclaration", "function", "declaration"):
+                        reference = child.get(field)
+                        # solc can serialize negative builtin IDs as unsigned 32-bit values.
+                        if type(reference) is int and 0 <= reference < 2**31:
+                            references.add(reference)
+                self.references[identity] = references
+
+    def for_contract(self, source: str, contract: str) -> dict[str, Any]:
+        if source not in self.units:
+            fail(f"solc output did not contain source {source!r}")
+        root = self.units[source]
+        selected = find_contract(root, contract)
+        used = set()
+        pending = [selected["id"]]
+        while pending:
+            identity = pending.pop()
+            if identity in used:
+                continue
+            used.add(identity)
+            for reference in sorted(self.references[identity]):
+                if reference in self.source_namespace_ids:
+                    continue
+                owner = self.owners.get(reference)
+                if owner is None:
+                    name, node = self.declarations[identity]
+                    fail(f"{name}:{node['src']}: declaration ID {reference} missing from analyzed sources")
+                pending.append(owner)
+
+        used_sources = {self.declarations[identity][0] for identity in used}
+        nodes = []
+        names: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for name in sorted(used_sources):
+            for node in self.units[name]["nodes"]:
+                kind = node["nodeType"]
+                if kind == "ImportDirective":
+                    continue
+                if kind == "UsingForDirective":
+                    fail(f"{name}: source-unit using directives require source-unit scopes")
+                if kind == "PragmaDirective":
+                    if len(used_sources) > 1 and node["literals"][0] != "solidity":
+                        fail(f"{name}: source-unit pragma requires source-unit scopes")
+                elif node["id"] not in used:
+                    continue
+                else:
+                    names.setdefault(node["name"], []).append((name, node))
+                nodes.append(node)
+
+        contract_names = {}
+        for declaration_name, group in names.items():
+            ambiguous = len({name for name, _ in group}) > 1
+            # Interfaces have no deployable identity. Other declarations can
+            # carry names into execution and need separately scoped keys.
+            if ambiguous and any(node.get("contractKind") != "interface" for _, node in group):
+                locations = ", ".join(sorted({name for name, _ in group}))
+                fail(f"ambiguous declaration {declaration_name!r} in {locations}")
+            for name, node in group:
+                if node["nodeType"] == "ContractDefinition":
+                    if ambiguous and node["id"] != selected["id"]:
+                        contract_names[node["id"]] = f"#source:{name}:{declaration_name}"
+                    else:
+                        contract_names[node["id"]] = declaration_name
+        return LinkedSourceUnit(root, nodes, selected["id"], contract_names, self.source_namespace_ids)
+
+
+def check_direct_import(code: str, contract: str, concrete: bool) -> dict[str, str]:
+    constructor_result = (
+        'if (model.program.constructorFunctionFor? model.decl).isSome then '
+        '"constructor-checked" else "constructor-missing"'
+        if concrete else '"checked"'
+    )
+    check = f'''
+open SolidCore.Solidity in
+#eval IO.println <| match TypeCheck.TypecheckedInput.checkedSourceUnit
+    SolidCore.Solidity.DirectImportAudit.importedSourceUnit with
+  | .error e => "typecheck: " ++ reprStr e
+  | .ok checked =>
+    match (do
+        let program ← TypeCheck.CheckedProgram.fromChecked checked
+        TypeCheck.CheckedProgram.contract program {lean_string(contract)}) with
+    | .error e => "executable: " ++ reprStr e
+    | .ok model => {constructor_result}
+'''
+    with tempfile.TemporaryDirectory(prefix="solidcore-direct-import-") as directory:
+        module = Path(directory) / "DirectImport.lean"
+        module.write_text("import SolidCore.Solidity.Checked\n" + code + check, encoding="utf-8")
+        result = subprocess.run(
+            ["lake", "env", "lean", str(module)],
+            cwd=Path(__file__).resolve().parents[1],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+    output = result.stdout.strip()
+    if result.returncode:
+        return {"stage": "lean", "error": output}
+    for line in output.splitlines():
+        if line in {"checked", "constructor-checked", "constructor-missing"}:
+            return {"stage": line}
+        stage, _, diagnostic = line.partition(": ")
+        if stage in {"typecheck", "executable"}:
+            return {"stage": stage, "error": diagnostic}
+    return {"stage": "lean", "error": f"unexpected Lean output: {output}"}
+
+
+def audit_direct_import(
+    output: dict[str, Any], analyzed_solc_028: bool, *, check: bool = False,
+) -> list[dict[str, Any]]:
+    """Try rendering each declaration and its original AST dependencies."""
+    graph = AnalyzedSourceGraph(output)
+    rows = []
+    for name, ast in graph.units.items():
+        for declaration in contract_definitions(ast):
+            contract = declaration["name"]
+            row = {
+                "source": name,
+                "name": contract,
+                "declarationId": declaration["id"],
+                "src": declaration["src"],
+                "kind": declaration["contractKind"],
+                "abstract": declaration.get("abstract", False),
+            }
+            try:
+                code = render_module(
+                    graph.for_contract(name, contract), name, contract,
+                    "SolidCore.Solidity.DirectImportAudit", True,
+                    analyzed_solc_028=analyzed_solc_028,
+                )
+            except ImportError as exc:
+                row.update(stage="import", error=str(exc))
+            else:
+                if check:
+                    concrete = row["kind"] == "contract" and not row["abstract"]
+                    row.update(check_direct_import(code, contract, concrete))
+                else:
+                    row.update(stage="rendered")
+            rows.append(row)
+    return rows
 
 
 def find_contract(ast: dict[str, Any], contract_name: str) -> dict[str, Any]:
@@ -659,10 +877,8 @@ def type_from_node(node: dict[str, Any]) -> str:
             name = "address payable"
         return type_from_name(name)
     if node_type == "UserDefinedTypeName":
-        path = node.get("pathNode", {}).get("name") or node.get("name")
-        if not isinstance(path, str):
-            fail("UserDefinedTypeName missing name")
-        return f"Ty.user ({path_from_segments(path.split('.'))})"
+        segments = node_path_segments(node, qualify_members=True)
+        return f"Ty.user ({path_from_segments(segments)})"
     if node_type == "Mapping":
         key_type = node.get("keyType")
         value_type = node.get("valueType")
@@ -704,20 +920,16 @@ def type_from_node(node: dict[str, Any]) -> str:
     fail(f"unsupported type node {node_type!r}")
 
 
-def type_from_expression_node(node: dict[str, Any]) -> str:
+def type_from_expression_node(node: dict[str, Any], *, qualify_members: bool = False) -> str:
     node_type = node.get("nodeType")
     if node_type == "ElementaryTypeNameExpression":
         type_name = node.get("typeName")
         if not isinstance(type_name, dict):
             fail("ElementaryTypeNameExpression missing typeName")
         return type_from_node(type_name)
-    if node_type == "Identifier":
-        name = node.get("name")
-        if not isinstance(name, str):
-            fail("type Identifier missing name")
-        return f"Ty.user ({path_from_name(name)})"
-    if node_type == "MemberAccess":
-        return f"Ty.user ({path_from_segments(node_path_segments(node))})"
+    if node_type in ("Identifier", "MemberAccess"):
+        path = path_from_segments(node_path_segments(node, qualify_members=qualify_members))
+        return f"Ty.user ({path})"
     if node_type == "IndexAccess" and is_type_expression_node(node):
         base = node.get("baseExpression")
         index = node.get("indexExpression")
@@ -728,7 +940,8 @@ def type_from_expression_node(node: dict[str, Any]) -> str:
             if not isinstance(index, dict):
                 fail("array type expression index must be an object")
             length_part = f"some {type_expression_length_nat_from_node(index)}"
-        return "Ty.array (" + type_from_expression_node(base) + ") (" + length_part + ")"
+        base_type = type_from_expression_node(base, qualify_members=qualify_members)
+        return f"Ty.array ({base_type}) ({length_part})"
     fail(f"unsupported type expression node {node_type!r}")
 
 
@@ -1051,9 +1264,14 @@ def abi_decode_type_arg_from_node(node: Any) -> str:
         components = node.get("components", [])
         if not isinstance(components, list):
             fail("TupleExpression.components must be a list")
-        return "Expr.tuple " + lean_list(
-            [tuple_item_from_node(component) for component in components]
-        )
+        items = []
+        for component in components:
+            if isinstance(component, dict) and is_type_expression_node(component):
+                ty = type_from_expression_node(component, qualify_members=True)
+                items.append(f"TupleItem.value (Expr.typeName ({ty}))")
+            else:
+                items.append(tuple_item_from_node(component))
+        return "Expr.tuple " + lean_list(items)
     return expr_from_node(node)
 
 
@@ -1099,8 +1317,11 @@ def expr_from_node(node: dict[str, Any]) -> str:
             fail("Identifier missing name")
         if name == "super":
             return f"Expr.ident {lean_string(name)}"
+        if node.get("referencedDeclaration") in SOURCE_NAMESPACE_IDS:
+            fail(f"unsupported source-unit member access through {name!r}")
         if is_type_expression_node(node):
-            return f"Expr.typeName (Ty.user ({path_from_name(name)}))"
+            return f"Expr.typeName ({type_from_expression_node(node)})"
+        name = TOP_LEVEL_NAMES_BY_ID.get(node.get("referencedDeclaration"), name)
         return f"Expr.ident {lean_string(name)}"
     if node_type == "Literal":
         kind = node.get("kind")
@@ -1302,6 +1523,11 @@ def expr_from_node(node: dict[str, Any]) -> str:
         # shape used by the unqualified enum-value form.
         if is_type_expression_node(node):
             return "Expr.typeName (" + type_from_expression_node(node) + ")"
+        if expression.get("referencedDeclaration") in SOURCE_NAMESPACE_IDS:
+            name = TOP_LEVEL_NAMES_BY_ID.get(node.get("referencedDeclaration"))
+            if name is None:
+                fail(f"unresolved source-unit member {member!r}")
+            return f"Expr.ident {lean_string(name)}"
         return f"Expr.member ({expr_from_node(expression)}) {lean_string(member)}"
     if node_type == "IndexAccess":
         base = node.get("baseExpression")
@@ -1386,8 +1612,180 @@ def expr_from_node(node: dict[str, Any]) -> str:
     fail(f"unsupported expression node {node_type!r}")
 
 
+def inline_yul_from_node(node: dict[str, Any]) -> str:
+    location = node.get("src", "unknown location")
+
+    def reject(message: str) -> None:
+        fail(f"inline Yul {location}: {message}")
+
+    block = node.get("AST", {})
+    if block.get("nodeType") != "YulBlock" or set(node.get("flags", [])) - {"memory-safe"}:
+        reject("unsupported assembly block")
+
+    external_references = node.get("externalReferences", [])
+    externals = {key: index for index, key in enumerate(sorted(
+        {reference["declaration"] for reference in external_references}
+    ))}
+    references: dict[str, tuple[int, str]] = {}
+    storage_slots: set[int] = set()
+    storage_reads: set[int] = set()
+    calldata_pointers: set[int] = set()
+    memory_structs: set[int] = set()
+    binding_names: dict[int, str] = {}
+    for reference in external_references:
+        declaration = reference["declaration"]
+        index = externals[declaration]
+        suffix = reference.get("suffix")
+        if reference["valueSize"] != 1 or reference["isOffset"]:
+            reject("unsupported Solidity local reference or reference suffix")
+        if reference["isSlot"] and suffix == "slot":
+            name = YUL_STORAGE_BINDINGS_BY_ID.get(declaration)
+            storage_slots.add(index)
+        elif not reference["isSlot"] and not suffix:
+            name = YUL_WORD_BINDINGS_BY_ID.get(declaration)
+            if name is None and declaration in YUL_CALLDATA_BINDINGS_BY_ID:
+                name = YUL_CALLDATA_BINDINGS_BY_ID[declaration]
+                calldata_pointers.add(index)
+            if name is None and declaration in YUL_MEMORY_STRUCT_BINDINGS_BY_ID:
+                name = YUL_MEMORY_STRUCT_BINDINGS_BY_ID[declaration]
+                memory_structs.add(index)
+        else:
+            name = None
+        if name is None:
+            reject("unsupported Solidity local reference or reference suffix")
+        binding_names[index] = name
+        source_span = reference["src"]
+        if source_span in references:
+            reject("duplicate Solidity reference")
+        references[source_span] = (index, f"{name}.slot" if index in storage_slots else name)
+
+    locals_: set[str] = set()
+    seen_references: set[str] = set()
+
+    def ref(identifier: dict[str, Any], *, assignment: bool = False) -> str:
+        name = identifier["name"]
+        source_span = identifier["src"]
+        if identifier["nodeType"] != "YulIdentifier":
+            reject("expected an identifier")
+        if source_span in references:
+            index, expected = references[source_span]
+            if name != expected:
+                reject("Solidity reference does not match its declaration")
+            if index in calldata_pointers and assignment:
+                reject("cannot assign a calldata aggregate pointer")
+            if index in storage_slots and not assignment:
+                storage_reads.add(index)
+            seen_references.add(source_span)
+            return f"(.external {index})"
+        if name not in locals_:
+            reject(f"unknown Yul local {name!r}")
+        return f"(.local {lean_string(name)})"
+
+    def word_literal(term: dict[str, Any]) -> int:
+        if term["nodeType"] != "YulLiteral" or term["kind"] != "number":
+            reject("expected a constant word")
+        text = term["value"]
+        value = int(text, 16 if text.startswith("0x") else 10)
+        if not 0 <= value < 2**256:
+            reject("literal is outside uint256")
+        return value
+
+    def expr(term: dict[str, Any]) -> str:
+        kind = term["nodeType"]
+        if kind == "YulIdentifier":
+            return f"(.read {ref(term)})"
+        if kind == "YulLiteral":
+            return f"(.literal {word_literal(term)})"
+        if kind != "YulFunctionCall":
+            reject(f"unsupported expression {kind}")
+        name = term["functionName"]["name"]
+        arguments = term["arguments"]
+        if name in {"not", "iszero"} and len(arguments) == 1:
+            op = "bitNot" if name == "not" else "isZero"
+            return f"(.{op} {expr(arguments[0])})"
+        if name in {"gas", "address", "calldatasize", "returndatasize"} and not arguments:
+            return f".{name}"
+        if (name, len(arguments)) in {("staticcall", 6), ("delegatecall", 6), ("call", 7), ("create", 3), ("create2", 4)}:
+            return f"(.{name} " + " ".join(map(expr, arguments)) + ")"
+        if name in {"mload", "calldataload"} and len(arguments) == 1:
+            return f"(.{name} {expr(arguments[0])})"
+        if name == "keccak256" and len(arguments) == 2:
+            return "(.keccak256 " + " ".join(map(expr, arguments)) + ")"
+        if name == "mulmod" and len(arguments) == 3:
+            return "(.mulmod " + " ".join(map(expr, arguments)) + ")"
+        if name in {"add", "sub", "mul", "div", "mod", "eq", "lt", "gt", "or", "and", "shl", "shr", "byte"} and len(arguments) == 2:
+            return f"(.binary .{name} " + " ".join(map(expr, arguments)) + ")"
+        reject(f"unsupported word operation {name!r}")
+
+    def render_stmts(statements: list[dict[str, Any]]) -> list[str]:
+        outer_locals = locals_.copy()
+        body = []
+        for statement in statements:
+            kind = statement["nodeType"]
+            if kind == "YulVariableDeclaration" and len(statement["variables"]) == 1:
+                variable = statement["variables"][0]
+                name = variable["name"]
+                if variable["nodeType"] != "YulTypedName" or variable.get("type") or name in locals_:
+                    reject(f"invalid Yul local declaration {name!r}")
+                value = statement.get("value")
+                rhs = expr(value) if value is not None else "(.literal 0)"
+                body.append(f".declare {lean_string(name)} {rhs}")
+                locals_.add(name)
+            elif kind == "YulAssignment" and len(statement["variableNames"]) == 1:
+                rhs = expr(statement["value"])
+                body.append(f".assign {ref(statement['variableNames'][0], assignment=True)} {rhs}")
+            elif kind == "YulIf":
+                condition = expr(statement["condition"])
+                branch = render_stmts(statement["body"]["statements"])
+                body.append(f".ifThen {condition} {lean_list(branch)}")
+            elif kind == "YulExpressionStatement":
+                call = statement["expression"]
+                if call["nodeType"] != "YulFunctionCall":
+                    reject("expected a statement-level builtin call")
+                builtin = call["functionName"]["name"]
+                arguments = call["arguments"]
+                if (builtin, len(arguments)) == ("extcodecopy", 4):
+                    body.append(".extcodecopy " + " ".join(map(expr, arguments)))
+                    continue
+                if builtin in {"returndatacopy", "calldatacopy", "mcopy"} and len(arguments) == 3:
+                    constructor = {"returndatacopy": "returndataCopy", "calldatacopy": "calldataCopy"}.get(builtin, builtin)
+                    body.append(f".{constructor} " + " ".join(map(expr, arguments)))
+                    continue
+                if builtin in {"log0", "log1", "log2", "log3", "log4"} and len(arguments) == 2 + int(builtin[-1]):
+                    offset, size, *topics = map(expr, arguments)
+                    body.append(f".log {offset} {size} {lean_list(topics)}")
+                    continue
+                if builtin == "pop" and len(arguments) == 1:
+                    body.append(f".pop {expr(arguments[0])}")
+                    continue
+                if builtin == "invalid" and not arguments:
+                    body.append(".invalid")
+                    continue
+                if builtin not in {"mstore", "mstore8", "revert", "return"} or len(arguments) != 2:
+                    reject(f"unsupported statement builtin {builtin!r}")
+                offset, operand = arguments
+                constructor = "returnBytes" if builtin == "return" else builtin
+                body.append(f".{constructor} {expr(offset)} {expr(operand)}")
+            else:
+                reject(f"unsupported statement {kind}")
+        locals_.intersection_update(outer_locals)
+        return body
+
+    body = render_stmts(block["statements"])
+    if seen_references != references.keys():
+        reject("unused Solidity reference metadata")
+    bindings = lean_list([lean_string(binding_names[index]) for index in range(len(externals))])
+    slots = f", storageSlots := {lean_list(list(map(str, sorted(storage_slots))))}" if storage_slots else ""
+    reads = f", storageSlotReads := {lean_list(list(map(str, sorted(storage_reads))))}" if storage_reads else ""
+    calldata = f", calldataPointers := {lean_list(list(map(str, sorted(calldata_pointers))))}" if calldata_pointers else ""
+    structs = f", memoryStructs := {lean_list(list(map(str, sorted(memory_structs))))}" if memory_structs else ""
+    return f"Stmt.inlineYul {{ externals := {bindings}{slots}{reads}{calldata}{structs}, body := {lean_list(body)} }}"
+
+
 def stmt_from_node(node: dict[str, Any]) -> str:
     node_type = node.get("nodeType")
+    if node_type == "InlineAssembly":
+        return inline_yul_from_node(node)
     if node_type == "Block":
         statements = node.get("statements", [])
         if not isinstance(statements, list):
@@ -2045,7 +2443,7 @@ def contract_kind(value: str) -> str:
 
 
 def render_contract(contract: dict[str, Any]) -> str:
-    name = contract.get("name")
+    name = CONTRACT_NAMES_BY_ID.get(contract.get("id"), contract.get("name"))
     if not isinstance(name, str):
         fail("ContractDefinition missing name")
     nodes = contract.get("nodes", [])
@@ -2151,11 +2549,92 @@ def source_item_from_node(node: dict[str, Any], contract_def_names: dict[int, st
 def render_module(ast: dict[str, Any], source_name: str, contract_name: str, namespace: str, body_only: bool, *, analyzed_solc_028: bool = False) -> str:
     global FUNCTION_PARAM_COUNT_BY_ID
     global FUNCTION_NAME_BY_ID
+    global YUL_WORD_BINDINGS_BY_ID
+    global YUL_STORAGE_BINDINGS_BY_ID
+    global YUL_CALLDATA_BINDINGS_BY_ID
+    global YUL_MEMORY_STRUCT_BINDINGS_BY_ID
+    global CONTRACT_NAMES_BY_ID
+    global TYPE_PATHS_BY_ID
+    global SOURCE_NAMESPACE_IDS
+    global TOP_LEVEL_NAMES_BY_ID
+    CONTRACT_NAMES_BY_ID = ast.contract_names if isinstance(ast, LinkedSourceUnit) else {}
+    SOURCE_NAMESPACE_IDS = ast.source_namespace_ids if isinstance(ast, LinkedSourceUnit) else set()
+    TOP_LEVEL_NAMES_BY_ID = (
+        {
+            node["id"]: CONTRACT_NAMES_BY_ID.get(node["id"], node["name"])
+            for node in ast["nodes"]
+            if "name" in node
+        }
+        if isinstance(ast, LinkedSourceUnit)
+        else {}
+    )
+    TYPE_PATHS_BY_ID = {
+        node["id"]: (CONTRACT_NAMES_BY_ID[contract["id"]], node["name"])
+        for contract in contract_definitions(ast)
+        if contract.get("id") in CONTRACT_NAMES_BY_ID
+        for node in contract["nodes"]
+        if node["nodeType"] in {"StructDefinition", "EnumDefinition", "UserDefinedValueTypeDefinition"}
+    }
     FUNCTION_PARAM_COUNT_BY_ID = collect_function_param_counts(ast)
     FUNCTION_NAME_BY_ID = collect_function_names_by_id(ast)
+    YUL_WORD_BINDINGS_BY_ID = {
+        node["id"]: node["name"]
+        for node in ast_objects(ast)
+        if node.get("nodeType") == "VariableDeclaration"
+        and (
+            node.get("typeDescriptions", {}).get("typeString") in {
+                "bool", "bytes32", "address", "address payable",
+            }
+            or re.fullmatch(r"uint[0-9]+", node.get("typeDescriptions", {}).get("typeString", ""))
+            or node.get("typeDescriptions", {}).get("typeString", "").startswith("contract ")
+            or (
+                node.get("storageLocation") == "memory"
+                and (
+                    node.get("typeDescriptions", {}).get("typeString") == "bytes"
+                    or (
+                        node.get("typeName", {}).get("nodeType") == "ArrayTypeName"
+                        and node["typeName"].get("length") is None
+                    )
+                )
+            )
+        )
+        and not node.get("stateVariable")
+    }
+    YUL_STORAGE_BINDINGS_BY_ID = {
+        node["id"]: node["name"]
+        for node in ast_objects(ast)
+        if node.get("nodeType") == "VariableDeclaration"
+        and node.get("storageLocation") == "storage"
+        and not node.get("stateVariable")
+    }
+    YUL_CALLDATA_BINDINGS_BY_ID = {
+        node["id"]: node["name"]
+        for node in ast_objects(ast)
+        if node.get("nodeType") == "VariableDeclaration"
+        and node.get("storageLocation") == "calldata"
+        and (
+            node.get("typeDescriptions", {}).get("typeString", "").startswith("struct ")
+            or (
+                node.get("typeName", {}).get("nodeType") == "ArrayTypeName"
+                and node["typeName"].get("length") is not None
+            )
+        )
+    }
+    YUL_MEMORY_STRUCT_BINDINGS_BY_ID = {
+        node["id"]: node["name"]
+        for node in ast_objects(ast)
+        if node.get("nodeType") == "VariableDeclaration"
+        and node.get("storageLocation") == "memory"
+        and node.get("typeDescriptions", {}).get("typeString", "").startswith("struct ")
+    }
     guard_no_unsupported_nodes(ast)
-    contract = find_contract(ast, contract_name)
     contracts = contract_definitions(ast)
+    if isinstance(ast, LinkedSourceUnit):
+        contract = next(item for item in contracts if item["id"] == ast.selected_id)
+        if contract["name"] != contract_name:
+            fail(f"linked source unit was selected for {contract['name']!r}, not {contract_name!r}")
+    else:
+        contract = find_contract(ast, contract_name)
     segments = namespace_segments(namespace)
     lines = []
     if not body_only:
@@ -2217,6 +2696,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("source", type=Path)
     parser.add_argument("--contract")
     parser.add_argument("--solc", default="solc")
+    input_mode = parser.add_mutually_exclusive_group()
+    input_mode.add_argument(
+        "--source-unit",
+        help="read the positional file as solc standard JSON output and select this source key",
+    )
+    input_mode.add_argument(
+        "--audit-direct-import",
+        action="store_true",
+        help="report renderer results for every declaration in solc standard JSON output",
+    )
+    parser.add_argument(
+        "--check-direct-import",
+        action="store_true",
+        help="run Lean for declarations rendered by --audit-direct-import",
+    )
+    parser.add_argument("--analyzed-solc-028", action="store_true")
     parser.add_argument(
         "--namespace",
         default="SolidCore.Solidity.SolcAstImport.Generated",
@@ -2241,10 +2736,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         pass
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.check_direct_import and not args.audit_direct_import:
+        parser.error("--check-direct-import requires --audit-direct-import")
     try:
-        solc = resolve_executable(args.solc)
         source = args.source.resolve()
-        source_name, ast = run_solc_ast(solc, source)
+        if args.audit_direct_import:
+            if args.check_direct_import:
+                resolve_executable("lake")
+            output = read_standard_json_output(source)
+            print(json.dumps(audit_direct_import(
+                output, args.analyzed_solc_028, check=args.check_direct_import,
+            ), indent=2))
+            return 0
+        if args.source_unit is not None:
+            source_name = args.source_unit
+            output = read_standard_json_output(source)
+            ast = source_ast(output, source_name)
+            if not args.audit_coverage and args.contract is not None:
+                ast = AnalyzedSourceGraph(output).for_contract(source_name, args.contract)
+        else:
+            source_name, ast = run_solc_ast(resolve_executable(args.solc), source)
         if args.audit_coverage:
             print(json.dumps(frontend_coverage(ast), indent=2, sort_keys=True))
             return 0
@@ -2257,6 +2768,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.contract,
                 args.namespace,
                 args.body_only,
+                analyzed_solc_028=args.analyzed_solc_028,
             ),
             end="",
         )

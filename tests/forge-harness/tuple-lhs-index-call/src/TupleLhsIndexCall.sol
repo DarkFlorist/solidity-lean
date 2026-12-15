@@ -60,6 +60,16 @@ contract TupleLhsIndexCallHarnessTarget {
         return logv; // 37
     }
 
+    function pair(uint256 a, uint256 b) internal returns (uint256, uint256) {
+        logv = logv * 10 + 5;
+        return (a, b);
+    }
+
+    function runNestedArguments() external returns (uint256) {
+        (xs[keyf()], z) = pair(rhs(3), rhs(4));
+        return logv;
+    }
+
     // Readers (used to confirm the stored values on both sides).
     function getXs(uint256 i) external view returns (uint256) { return xs[i]; }
     function getYs(uint256 i) external view returns (uint256) { return ys[i]; }

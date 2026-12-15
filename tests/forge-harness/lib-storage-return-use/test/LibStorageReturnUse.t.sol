@@ -16,4 +16,9 @@ contract LibStorageReturnUseForgeTest {
         harness.setThrough(42);
         require(harness.getThrough() == 42, "internal storage-return use set/get");
     }
+
+    function testWriteWithNestedArgumentKeepsStorageReference() public {
+        require(harness.writeWithNestedArgument(42) == 86, "nested argument storage alias");
+        require(harness.getThrough() == 43, "nested argument persisted write");
+    }
 }

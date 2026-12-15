@@ -346,6 +346,7 @@ def Stmt.inlineConstantsFuel : Nat -> ConstantEnv -> Stmt -> Stmt
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (inlineStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 /-- Rewrite a statement list in source order. A local declaration shadows a
@@ -533,6 +534,7 @@ def Stmt.rewriteSuperCallsFuel (contractName : Name) : Nat -> Stmt -> Stmt
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (rewriteStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.rewriteSuperCallsFuel (contractName : Name) :
@@ -740,6 +742,7 @@ def Stmt.rewriteBaseCallsFuel (baseNames stateNames : List Name) :
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (rewriteStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.rewriteBaseCallsFuel (baseNames stateNames : List Name) :
@@ -927,6 +930,11 @@ def StructEnv.extendDecl (env : StructEnv) (decl : StructDecl) :
 -- renderer can recover the canonical (`Lib.S`) name from a written path.
 def StructDecl.stampScope (scope : Name) (decl : StructDecl) : StructDecl :=
   { decl with declScope? := some scope }
+
+def StructDecl.canonicalPath (decl : StructDecl) : Path :=
+  match decl.declScope? with
+  | some scope => qualifiedPath scope decl.name
+  | none => pathOfName decl.name
 
 def StructEnv.extendQualifiedDecl (env : StructEnv)
     (scope : Name) (decl : StructDecl) : StructEnv :=
@@ -1228,6 +1236,7 @@ def Stmt.resolveUserTypesFuel : Nat -> UserTypeEnv -> Stmt -> Stmt
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveUserTypesFuel :
@@ -1565,6 +1574,7 @@ def Stmt.resolveEnumsFuel : Nat -> EnumEnv -> Stmt -> Stmt
       | Stmt.continue => Stmt.continue
       | Stmt.unchecked body => Stmt.unchecked (resolveStmt body)
       | Stmt.inlineAssembly code => Stmt.inlineAssembly code
+      | Stmt.inlineYul assembly => Stmt.inlineYul assembly
       | Stmt.modifierPlaceholder => Stmt.modifierPlaceholder
 
 def CatchClause.resolveEnumsFuel :
@@ -1669,7 +1679,7 @@ def StructDecl.field? (decl : StructDecl) (target : Name) :
   decl.fields.find? (fun field => field.name == target)
 
 def Ty.structDecl? (env : StructEnv) : Ty -> Option StructDecl
-  | Ty.user path => StructEnv.lookup? env path
+  | Ty.user path | Ty.struct path _ => StructEnv.lookup? env path
   | _ => none
 
 mutual
@@ -1686,7 +1696,7 @@ def Ty.resolveStructsFuel : Nat -> StructEnv -> Ty -> Ty
       | Ty.user path =>
           match StructEnv.lookup? env path with
           | some decl =>
-              Ty.struct path (decl.fields.map (fun field => resolve field.ty))
+              Ty.struct (StructDecl.canonicalPath decl) (decl.fields.map (fun field => resolve field.ty))
           | none => Ty.user path
       | Ty.functionWithLocations params paramLocations returns returnLocations
           mutability visibility =>
@@ -2207,6 +2217,7 @@ def Stmt.resolveStructsInSeqFuel :
       | Stmt.continue => (Stmt.continue, typeEnv)
       | Stmt.unchecked body => (Stmt.unchecked (resolveStmt body), typeEnv)
       | Stmt.inlineAssembly code => (Stmt.inlineAssembly code, typeEnv)
+      | Stmt.inlineYul assembly => (Stmt.inlineYul assembly, typeEnv)
       | Stmt.modifierPlaceholder => (Stmt.modifierPlaceholder, typeEnv)
 
 end
@@ -4514,11 +4525,6 @@ def externalFunctionSignatureWithLocations? (name : Name) (argTys : List Ty)
 def Path.canonicalString (path : Path) : String :=
   joinStringsWith "." path.segments
 
-def StructDecl.canonicalPath (decl : StructDecl) : Path :=
-  match decl.declScope? with
-  | some scope => qualifiedPath scope decl.name
-  | none => pathOfName decl.name
-
 /-- Canonicalize a struct's WRITTEN path (`S` inside `Lib`, or `Lib.S`)
     through the same `StructEnv` that resolved it; falls back to the written
     path (already canonical for file-level structs). -/
@@ -6191,29 +6197,29 @@ def ExternalCallKindEntry.namedArgExprs? (entry : ExternalCallKindEntry)
 -- `Expr.toCoreFixedBytesLiteralAs?` — the SAME conversion TypeCheck already
 -- accepts (`toCoreFixedBytesLiteralAs?` / `Literal.toFixedBytesWord?`).
 --
--- Every other implicit conversion (number literal ⇒ `uintN`/`intN`, an exact
--- match, …) is byte-identical to the env-free encoding: a number literal's
--- `uint256` word equals its `uintN` word, so those keep the plain path — when the
--- arg's `abiTy?` already equals the parameter type, and otherwise
--- `toCoreFixedBytesLiteralAs?` returns `none` for non-`bytesN` targets so this
--- function returns `none` and the caller falls back to the env-free lowering
--- (whose bytes are already correct there). This mirrors solc's overload
--- resolution: any literal convertible to two distinct parameter types is
--- rejected by solc as ambiguous, so a lowered (accepted) call always has a
--- unique applicable signature.
+-- Check untyped integer literals against the declared parameter before using
+-- their default ABI type. String literals may also target dynamic bytes.
 def Expr.toAbiEncodeArgAgainst? (storageNames : List Name) (paramTy : Ty)
-    (expr : Expr) : Option (CoreTy × CoreExpr) :=
-  match Expr.abiTy? storageNames expr with
-  | some ty =>
-      if ty == paramTy then do
-        let coreTy ← Ty.toCore? ty
-        let coreExpr ← Expr.toCore? storageNames expr
-        some (coreTy, coreExpr)
-      else do
-        let coreTy ← Ty.toCore? paramTy
-        let coreExpr ← Expr.toCoreFixedBytesLiteralAs? paramTy expr
-        some (coreTy, coreExpr)
-  | none => none
+    (expr : Expr) : Option (CoreTy × CoreExpr) := do
+  let coreTy ← Ty.toCore? paramTy
+  let sourceTy := Expr.abiTy? storageNames expr
+  let integerWidening :=
+    match sourceTy, paramTy with
+    | some actual@(Ty.uint _), Ty.uint _
+    | some actual@(Ty.int _), Ty.int _ => Ty.canImplicitlyConvert actual paramTy
+    | _, _ => false
+  let coreExpr ←
+    if Ty.isIntOrUint paramTy && Expr.isRawNumberLiteralExpression expr then
+      Expr.toCoreNumericLiteralAs? paramTy expr
+    else if sourceTy == some paramTy || integerWidening then
+      Expr.toCore? storageNames expr
+    else
+      match paramTy, expr with
+      | Ty.bytes, Expr.literal (Literal.string _)
+      | Ty.bytes, Expr.literal (Literal.unicodeString _) =>
+          Expr.toCore? storageNames expr
+      | _, _ => Expr.toCoreFixedBytesLiteralAs? paramTy expr
+  some (coreTy, coreExpr)
 
 -- Zip the DECLARED parameter types with the (already param-ordered, positional)
 -- argument expressions, encoding each against its parameter type. Length
@@ -6307,12 +6313,9 @@ def Expr.functionPointerSelectorCore? (storageNames : List Name)
       let elseCore ← Expr.functionPointerSelectorCore? storageNames elsePointer argTys
       some (SolidCore.Solidity.Source.Expr.ternary condCore thenCore elseCore)
   | Expr.member _ name => do
-      if name == "call" || name == "staticcall" ||
-          name == "delegatecall" || name == "send" ||
-          name == "transfer" then
-        none
-      else
-        some ()
+      -- The type checker validates that encodeCall receives a declared external
+      -- function. A member such as IERC20.transfer may share a name with an
+      -- address builtin while having a different selector.
       let signature ← externalFunctionSignature? name argTys
       some
         (SolidCore.Solidity.Source.Expr.word
@@ -6868,9 +6871,13 @@ def Expr.externalCallDiscardCoreWithKindEnv? (storageNames : List Name)
     (expr : Expr)
     (argEnvLower : Ty -> Expr -> Option CoreExpr := fun _ _ => none) :
     Option CoreStmt :=
+  let returnTys :=
+    (Expr.externalCallDeclaredReturnTysWithKindEnv?
+      storageNames env externalCallKindEnv expr).getD []
+  -- The compiler checks the return ABI even when the caller ignores the value.
   Expr.externalCallWithReturnsCoreWithKindEnv?
     (argEnvLower := argEnvLower)
-    storageNames env externalCallKindEnv "__ext" [] expr
+    storageNames env externalCallKindEnv "__ext" returnTys expr
     (fun _ => SolidCore.Solidity.Source.Stmt.skip)
 
 def Expr.externalCallDiscardCoreWithTypeEnv? (storageNames : List Name)

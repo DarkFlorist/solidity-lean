@@ -33,4 +33,10 @@ contract TupleLhsIndexCallForgeTest {
         require(t.getXs(2) == 3, "both xs2");
         require(t.getZ() == 9, "both z");
     }
+
+    function testNestedArgumentsBeforeTargetIndex() public {
+        TupleLhsIndexCallHarnessTarget t = new TupleLhsIndexCallHarnessTarget();
+        require(t.runNestedArguments() == 3457, "nested argument order");
+        require(t.getXs(2) == 3 && t.getZ() == 4, "nested argument assignment");
+    }
 }

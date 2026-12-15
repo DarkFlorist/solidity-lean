@@ -9,6 +9,11 @@ contract FreeFnNestedArgForgeTest {
         require(t.run(5) == 11, "run");
     }
 
+    function testLibraryCallsInsideFreeFunction() public {
+        FreeFnNestedArgHarnessTarget t = new FreeFnNestedArgHarnessTarget();
+        require(t.runLibrary(5) == 8, "runLibrary");
+    }
+
     function testFreeNestedInMemberArg() public {
         FreeFnNestedArgHarnessTarget t = new FreeFnNestedArgHarnessTarget();
         require(t.runMember(5) == 110, "runMember");
