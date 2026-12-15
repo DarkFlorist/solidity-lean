@@ -1,0 +1,48 @@
+-- Recover the high limb from residues modulo w and w-1.
+private theorem recover (w p : Nat) (positive : 1 < w) (bound : p ≤ (w-1)*(w-1)) :
+    let low := p%w
+    let mm := p%(w-1)
+    ((mm+w-low)%w + w - (if mm < low then 1 else 0)) % w = p/w := by
+  let q := p/w
+  let l := p%w
+  let mm := p%(w-1)
+  have decomp : w*q+l = p := Nat.div_add_mod p w
+  have low : l < w := Nat.mod_lt _ (by omega)
+  have high : q < w-1 := by
+    apply (Nat.div_lt_iff_lt_mul (by omega : 0 < w)).mpr
+    exact Nat.lt_of_le_of_lt bound (Nat.mul_lt_mul_of_pos_left (by omega) (by omega))
+  have modEq : mm = (q+l)%(w-1) := by
+    change p%(w-1) = _
+    have decomp' : p = q+l + q*(w-1) := by
+      rw [Nat.mul_comm q (w-1), Nat.sub_mul, Nat.one_mul]
+      have le : q ≤ w*q := by simpa using Nat.mul_le_mul_right q (show 1 ≤ w by omega)
+      omega
+    rw [decomp', Nat.mul_comm q (w-1), Nat.add_mul_mod_self_left]
+  change ((mm + w - l) % w + w - (if mm < l then 1 else 0)) % w = q
+  by_cases small : q+l < w-1
+  · rw [Nat.mod_eq_of_lt small] at modEq
+    have ge : ¬mm < l := by rw [modEq]; exact Nat.not_lt.mpr (Nat.le_add_left l q)
+    rw [if_neg ge]
+    have h : mm+w-l = q+w := by omega
+    rw [h]
+    simp [Nat.mod_eq_of_lt (by omega : q < w)]
+  · have small' : q+l-(w-1) < w-1 := by omega
+    rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt small'] at modEq
+    have lt : mm < l := by omega
+    rw [if_pos lt]
+    have h : mm+w-l = q+1 := by omega
+    rw [h, Nat.mod_eq_of_lt (by omega : q+1 < w)]
+    have h' : q+1+w-1 = q+w := by omega
+    rw [h']
+    simp [Nat.mod_eq_of_lt (by omega : q < w)]
+
+private theorem exactAt (w a b : Nat) (large : 1 < w) (ha : a < w) (hb : b < w) :
+    blockResultAt w a b = (a*b / w, a*b % w) := by
+  have bound : a*b ≤ (w-1)*(w-1) := Nat.mul_le_mul (by omega) (by omega)
+  have nonzero : w-1 ≠ 0 := by omega
+  simp [blockResultAt, imported, run, Term.eval, nonzero]
+  exact recover w (a*b) large bound
+
+theorem exactLimbs (a b : Nat) (ha : a < modulus) (hb : b < modulus) :
+    blockResultAt modulus a b = (a*b / modulus, a*b % modulus) :=
+  exactAt modulus a b (by decide) ha hb

@@ -3627,6 +3627,34 @@ def Stmt.lowerCore? (internalFuel : Nat) (ctx? : Option StmtLoweringCtx)
   -- reached identically through the env-less fallback when a ctx was
   -- present.
   match stmt with
+  | Stmt.expr (Expr.call (Expr.ident (marker@"#yul.scratchStore")) [.positional (.literal (.number text)), .positional value])
+  | Stmt.expr (Expr.call (Expr.ident (marker@"#yul.scratchStore8")) [.positional (.literal (.number text)), .positional value])
+  | Stmt.expr (Expr.call (Expr.ident (marker@"#yul.scratchReturn")) [.positional (.literal (.number text)), .positional value]) => do
+      let offset ← parseNumberNat? text
+      let kind : SolidCore.Solidity.Source.ScratchWrite :=
+        if marker == "#yul.scratchStore" then .word
+        else if marker == "#yul.scratchStore8" then .byte else .returnPrefix
+      return .scratchWrite kind offset (← Expr.toCore? storageNames value)
+  | Stmt.expr (Expr.call (Expr.ident "#yul.log2") [.positional data, .positional t0, .positional t1]) => do
+      let args ← mapOption (Expr.toCore? storageNames) [data,t0,t1]
+      return .emitEvent "#yul.log2" args
+  | Stmt.expr (Expr.call (Expr.ident "#yul.log4")
+        [.positional data, .positional t0, .positional t1, .positional t2, .positional t3]) => do
+      let args ← mapOption (Expr.toCore? storageNames) [data, t0, t1, t2, t3]
+      return .emitEvent "#yul.log4" args
+  | Stmt.expr (Expr.call (Expr.ident "#yul.returnPrefixedCode") [Arg.positional data]) =>
+      return .returnPrefixedCode (← Expr.toCore? storageNames data)
+  | Stmt.expr (Expr.assign (Expr.ident name) AssignOp.assign
+        (Expr.call (Expr.ident "#yul.slot") [Arg.positional slot])) => do
+      let ctx ← ctx?
+      if !StorageRefEnv.isStorageRef ctx.storageRefEnv name then none else some ()
+      let ty ← TypeEnv.lookup? ctx.env name
+      let layout ← Ty.toCoreStorageLayout? ty
+      let base ← match slot with
+        | Expr.call (Expr.ident "#yul.slotOf") [Arg.positional (Expr.ident other)] =>
+            if StorageRefEnv.isStorageRef ctx.storageRefEnv other then some (.storageRefSlot other []) else none
+        | _ => Expr.toCore? storageNames slot
+      some (.bindRawSlot name layout base)
   | Stmt.empty => some SolidCore.Solidity.Source.Stmt.skip
   | Stmt.inlineAssembly "" => some SolidCore.Solidity.Source.Stmt.skip
   -- Solidity accepts the special base-dispatch namespace as a bare
